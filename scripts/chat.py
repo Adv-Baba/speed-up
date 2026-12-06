@@ -173,7 +173,7 @@ def _manage_history(
 def main():
     parser = argparse.ArgumentParser(description="Interactive Chat for nplus1-moe (2+1-bit & 4+1-bit)")
     parser.add_argument("--model-dir", required=True, help="Directory created by one-time scripts/convert.py")
-    parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1"], help="2p1 (2.0 bpw) or 4p1 (3.0 bpw)")
+    parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1", "16p1"], help="2p1 (2.0 bpw), 4p1 (3.0 bpw), or 16p1 (9.0 bpw FP16)")
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")

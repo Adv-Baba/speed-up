@@ -6,7 +6,7 @@
 
 **Run 30B–300B+ Mixture-of-Experts (MoE) Text & Vision-Language LLMs on Apple Silicon Macs without loading the full model into RAM.**
 
-This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`~2.2 bpw`)**, and **`4+1`-bit (`3.0 bpw`)** **True/False Sorted Sparse Quantization** design patterns combined with:
+This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`~2.2 bpw`)**, **`4+1`-bit (`3.0 bpw`)**, and **`16+1`-bit (`9.0 bpw`, lossless FP16)** **True/False Sorted Sparse Quantization** design patterns combined with:
 
 - **Apple Metal `ctz()` bit-skipping kernels** — skip 50% of weights (`0` bits in the mask) in hardware, cutting memory bandwidth and FLOPs in half.
 - **2-Launch Zero-Copy Fused MoE Metal Kernels** — fuse `gate + up + SiLU` in Launch 1 and `down + router weighted sum` in Launch 2 directly from a contiguous Unified Memory slab.
@@ -25,14 +25,16 @@ Every group of **32 weights** is magnitude-sorted into the top-16 **True** (kept
         ▼  Sort by |w| → keep top 16 (True), zero bottom 16 (False)
 ┌─────────────────────────────────┬──────────────────────────────────────┐
 │  32-bit True/False Bitmask (4B) │  Packed Non-Zero Values (16 weights) │
-│  1 = active, 0 = skipped        │  • 2+1-bit: uint32 (4B) → 16 × 2-bit │
-│                                 │  • 4+1-bit: uint64 (8B) → 16 × 4-bit │
+│  1 = active, 0 = skipped        │  • 2+1-bit:  uint32  (4B)  → 16 × 2-bit  │
+│                                 │  • 4+1-bit:  uint64  (8B)  → 16 × 4-bit  │
+│                                 │  • 16+1-bit: float16 (32B) → 16 × FP16   │
 └─────────────────────────────────┴──────────────────────────────────────┘
         + 1 × FP16 scale per 64-weight group (1B/block amortized)
 ```
 
 | Format | Mask | Values (16 active) | Effective Bits/Weight | 80B MoE SSD Size | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`16+1`-bit (`16:32`)** | `uint32` (1 bit/wt) | `float16` (16 × FP16, no scales) | **`9.0 bpw`** | **`~38 GB` (35B) / `~87 GB` (80B)** | **Zero quantization error** on kept weights (exact FP16 + 50% hardware skip) |
 | **Standard 4-bit** | none | 32 × 4-bit | `4.5 bpw` | `43.5 GB` | Baseline reference |
 | **`4+1`-bit (`16:32`)** | `uint32` (1 bit/wt) | `uint64` (16 × 4-bit) | **`3.0 bpw`** | **`29.3 GB`** | Near-lossless quality (`93.2%` Top-1 match) |
 | **`3+1` Dynamic-LSB** | `uint32` (1 bit/wt) | `uint32` (16 × 2-bit) + rank-16 context `b0` | **`~2.2 bpw`** | **`~22 GB`** | Higher accuracy than `2+1` + dynamic layer skip (great for VLMs!) |

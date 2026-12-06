@@ -29,9 +29,10 @@ from mlx_lm.models.deepseek_v41.layers import (
 from mlx_lm.models.deepseek_v41.model import _window_indices
 from mlx_lm.tokenizer_utils import load as load_tokenizer
 
-from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE
+from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE, FastSlab16P1MoE
 from .q2p1 import Q2P1SSDStore
 from .q4p1 import Q4P1SSDStore
+from .q16p1 import Q16P1SSDStore
 
 
 class _DeepSeek4LayerCache(LayerCache):
@@ -483,7 +484,7 @@ class _DeepSeek4MoE(nn.Module):
                 "norm_topk_prob": self.norm_topk_prob,
             },
         )()
-        cls = FastSlab4P1MoE if mode == "4p1" else FastSlab2P1MoE
+        cls = FastSlab16P1MoE if mode == "16p1" else (FastSlab4P1MoE if mode == "4p1" else FastSlab2P1MoE)
         self.slab = cls(dummy_orig, layer_id, self.num_experts, store, top_p=top_p, min_k=min_k)
 
     @property
@@ -679,7 +680,8 @@ def load_deepseek4_nplus1(
 ):
     """Load a GGUF-converted + 4-bit-dense DeepSeek-V4-Flash directory into DeepSeek4Model."""
     model_dir = Path(model_dir)
-    matches = sorted(model_dir.glob("*4p1bit*.bin" if mode == "4p1" else "*2p1bit*.bin"))
+    glob_pat = "*16p1bit*.bin" if mode == "16p1" else ("*4p1bit*.bin" if mode == "4p1" else "*2p1bit*.bin")
+    matches = sorted(model_dir.glob(glob_pat))
     if not matches:
         raise FileNotFoundError(f"No {mode} packfile found in {model_dir}.")
     pack_path = matches[0]
@@ -693,9 +695,13 @@ def load_deepseek4_nplus1(
 
     weights = mx.load(str(dense_path))
     store = (
-        Q4P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
-        if mode == "4p1"
-        else Q2P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        Q16P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        if mode == "16p1"
+        else (
+            Q4P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+            if mode == "4p1"
+            else Q2P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        )
     )
     model = DeepSeek4Model(cfg, weights, store, mode=mode, top_p=top_p, min_k=min_k)
     mx.eval(model.parameters())

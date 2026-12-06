@@ -1,4 +1,4 @@
-"""nplus1-moe: Custom 2+1-bit & 4+1-bit True/False Sparse Metal Quantization + Required-Pattern SSD Streaming."""
+"""nplus1-moe: Custom 2+1-bit, 3+1-bit, 4+1-bit & 16+1-bit True/False Sparse Metal Quantization + Required-Pattern SSD Streaming."""
 
 from .q2p1 import (
     Q2P1PacketLayout,
@@ -14,13 +14,26 @@ from .q4p1 import (
     q4p1_fused_moe_forward,
     quantize_4p1bit_sorted,
 )
+from .q16p1 import (
+    Q16P1PacketLayout,
+    Q16P1SSDStore,
+    q16p1_batched_matvec,
+    q16p1_fused_moe_forward,
+    quantize_16p1bit_sorted,
+)
 from .q3p1 import (
     FastSlab3P1MoE,
     Q3P1PacketLayout,
     Q3P1SSDStore,
     quantize_3p1_dynamic_lsb,
 )
-from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE, configure_dynamic_slab, load_nplus1_model
+from .moe_runtime import (
+    FastSlab2P1MoE,
+    FastSlab4P1MoE,
+    FastSlab16P1MoE,
+    configure_dynamic_slab,
+    load_nplus1_model,
+)
 from .vlm_runtime import load_nplus1_vlm
 from .api import EngineStats, GenerationResult, NPlus1Engine
 from .gguf_reader import GGUFReader, GGUFTensorInfo, dequantize_ggml
@@ -36,9 +49,15 @@ __all__ = [
     "q4p1_batched_matvec",
     "q4p1_fused_moe_forward",
     "quantize_4p1bit_sorted",
+    "Q16P1PacketLayout",
+    "Q16P1SSDStore",
+    "q16p1_batched_matvec",
+    "q16p1_fused_moe_forward",
+    "quantize_16p1bit_sorted",
     "FastSlab2P1MoE",
     "FastSlab3P1MoE",
     "FastSlab4P1MoE",
+    "FastSlab16P1MoE",
     "Q3P1PacketLayout",
     "Q3P1SSDStore",
     "quantize_3p1_dynamic_lsb",

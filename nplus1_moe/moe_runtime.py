@@ -16,6 +16,7 @@ from mlx_lm.utils import _get_classes
 
 from .q2p1 import Q2P1SSDStore, q2p1_batched_matvec, q2p1_fused_moe_forward
 from .q4p1 import Q4P1SSDStore, q4p1_batched_matvec, q4p1_fused_moe_forward
+from .q16p1 import Q16P1SSDStore, q16p1_batched_matvec, q16p1_fused_moe_forward
 
 
 class _BaseFastSlabMoE(nn.Module):
@@ -45,6 +46,7 @@ class _BaseFastSlabMoE(nn.Module):
         self._slabs: list[mx.array] | None = None
         self._pending: dict[int, tuple[mx.array, ...]] = {}
         self._inflight: dict[int, object] = {}
+        self._n_tensors = 9
         self._next_ref = None
         self._prev_ref = None
         self._coact: dict[int, int] = {}  # layer L top-eid -> predicted layer L+1 top-eid (CPU, zero GPU sync)
@@ -79,7 +81,7 @@ class _BaseFastSlabMoE(nn.Module):
             eids = eids[-max_slab_experts:]
 
         if self._slabs is None:
-            new_tensors = [mx.stack([self._pending[e][i] for e in eids], axis=0) for i in range(9)]
+            new_tensors = [mx.stack([self._pending[e][i] for e in eids], axis=0) for i in range(self._n_tensors)]
             self._slabs = new_tensors
             for idx, eid in enumerate(eids):
                 self.eid_to_slot[eid] = idx
@@ -95,7 +97,7 @@ class _BaseFastSlabMoE(nn.Module):
 
         if grow_eids:
             start = self._count
-            grow_t = [mx.stack([self._pending[e][i] for e in grow_eids], axis=0) for i in range(9)]
+            grow_t = [mx.stack([self._pending[e][i] for e in grow_eids], axis=0) for i in range(self._n_tensors)]
             self._slabs = [mx.concatenate([old, new], axis=0) for old, new in zip(self._slabs, grow_t)]
             for offset, eid in enumerate(grow_eids):
                 self.eid_to_slot[eid] = start + offset
@@ -109,7 +111,7 @@ class _BaseFastSlabMoE(nn.Module):
                 self.eid_to_slot[eid] = slot
                 victim_slots.append(slot)
             slot_arr = mx.array(victim_slots, dtype=mx.int32)
-            for i in range(9):
+            for i in range(self._n_tensors):
                 upd = mx.stack([self._pending[e][i] for e in repl_eids], axis=0)
                 if self._slabs[i].dtype == mx.uint64:
                     s32 = self._slabs[i].view(mx.uint32)
@@ -231,6 +233,12 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
     def _bmv_call(self, x_sel, m, v, s):
         return q2p1_batched_matvec(x_sel, m, v, s, self.store.lut)  # type: ignore[union-attr]
 
+    def _prefill_expert(self, x_sel, n_sel: int, tup_b):
+        gm, gv, gs, um, uv, us, dm, dv, ds = tup_b
+        g = self._bmv_call(x_sel, mx.broadcast_to(gm, (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv, (n_sel,) + gv.shape[1:]), mx.broadcast_to(gs, (n_sel,) + gs.shape[1:]))
+        u = self._bmv_call(x_sel, mx.broadcast_to(um, (n_sel,) + um.shape[1:]), mx.broadcast_to(uv, (n_sel,) + uv.shape[1:]), mx.broadcast_to(us, (n_sel,) + us.shape[1:]))
+        return self._bmv_call(nn.silu(g) * u, mx.broadcast_to(dm, (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv, (n_sel,) + dv.shape[1:]), mx.broadcast_to(ds, (n_sel,) + ds.shape[1:]))
+
     def forward_routed(self, x_flat: mx.array, inds: mx.array, weights: mx.array) -> mx.array:
         """Execute pre-routed experts (used by custom architectures like DeepSeek-V4)."""
         orig_dtype = x_flat.dtype
@@ -267,7 +275,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
             if pend_eids:
                 Kp = len(pend_eids)
-                pend_t = [mx.stack([self._pending[e][i] for e in pend_eids], axis=0) for i in range(9)]
+                pend_t = [mx.stack([self._pending[e][i] for e in pend_eids], axis=0) for i in range(self._n_tensors)]
                 y_total = y_total + self._fused_call(
                     x_1d,
                     mx.arange(Kp, dtype=mx.int32),
@@ -294,9 +302,9 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
             if eid in self.eid_to_slot and self._slabs is not None:
                 s = self.eid_to_slot[eid]
-                gm, gv, gs, um, uv, us, dm, dv, ds = (t[s : s + 1] for t in self._slabs)
+                tup_b = tuple(t[s : s + 1] for t in self._slabs)
             elif eid in self._pending:
-                gm, gv, gs, um, uv, us, dm, dv, ds = (t[None] for t in self._pending[eid])
+                tup_b = tuple(t[None] for t in self._pending[eid])
             else:
                 slot = self.layer_idx * self.num_experts + eid
                 t0 = time.perf_counter()
@@ -305,15 +313,13 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 self.store.stats.ssd_reads += 1
                 self.store.stats.ssd_bytes_read += self.store.layout.aligned_bytes
                 tup = tuple(mx.array(a.astype(np.uint32) if a.dtype == np.uint16 else a) for a in res)
-                gm, gv, gs, um, uv, us, dm, dv, ds = (t[None] for t in tup)
+                tup_b = tuple(t[None] for t in tup)
                 # Keep in cache only while under the RAM cap
                 if self.max_slab_experts == 0 or self.num_loaded < self.max_slab_experts:
                     mx.eval(*tup)
                     self._pending[eid] = tup
 
-            g = self._bmv_call(x_sel, mx.broadcast_to(gm, (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv, (n_sel,) + gv.shape[1:]), mx.broadcast_to(gs, (n_sel,) + gs.shape[1:]))
-            u = self._bmv_call(x_sel, mx.broadcast_to(um, (n_sel,) + um.shape[1:]), mx.broadcast_to(uv, (n_sel,) + uv.shape[1:]), mx.broadcast_to(us, (n_sel,) + us.shape[1:]))
-            y = self._bmv_call(nn.silu(g) * u, mx.broadcast_to(dm, (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv, (n_sel,) + dv.shape[1:]), mx.broadcast_to(ds, (n_sel,) + ds.shape[1:]))
+            y = self._prefill_expert(x_sel, n_sel, tup_b)
             mx.eval(y)
             out_np[tok_pos, k_pos, :] = np.asarray(y)
 
@@ -356,7 +362,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
             if pend_eids:
                 Kp = len(pend_eids)
-                pend_t = [mx.stack([self._pending[e][i] for e in pend_eids], axis=0) for i in range(9)]
+                pend_t = [mx.stack([self._pending[e][i] for e in pend_eids], axis=0) for i in range(self._n_tensors)]
                 y_total = y_total + self._fused_call(
                     x_1d, mx.arange(Kp, dtype=mx.int32), mx.array([w_map[e] for e in pend_eids], dtype=mx.float32), pend_t
                 ).astype(mx.float32)
@@ -386,6 +392,24 @@ class FastSlab4P1MoE(FastSlab2P1MoE):
 
     def _bmv_call(self, x_sel, m, v, s):
         return q4p1_batched_matvec(x_sel, m, v, s)
+
+
+class FastSlab16P1MoE(FastSlab2P1MoE):
+    """2-launch fused Metal MoE for Custom 16+1-bit (16:32, 9.0 bpw, exact FP16 on kept weights)."""
+
+    def __init__(self, orig_mlp, layer_idx, num_experts, store, top_p=0.85, min_k=4):
+        super().__init__(orig_mlp, layer_idx, num_experts, store, top_p=top_p, min_k=min_k)
+        self._n_tensors = 6
+
+    def _fused_call(self, x_1d, slot_ids, weights, tensors):
+        gm, gv, um, uv, dm, dv = tensors
+        return q16p1_fused_moe_forward(x_1d, slot_ids, weights, gm, gv, um, uv, dm, dv)
+
+    def _prefill_expert(self, x_sel, n_sel: int, tup_b):
+        gm, gv, um, uv, dm, dv = tup_b
+        g = q16p1_batched_matvec(x_sel, mx.broadcast_to(gm, (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv, (n_sel,) + gv.shape[1:]))
+        u = q16p1_batched_matvec(x_sel, mx.broadcast_to(um, (n_sel,) + um.shape[1:]), mx.broadcast_to(uv, (n_sel,) + uv.shape[1:]))
+        return q16p1_batched_matvec(nn.silu(g) * u, mx.broadcast_to(dm, (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv, (n_sel,) + dv.shape[1:]))
 
 
 def configure_dynamic_slab(moes, store, max_um_gb: float, model=None) -> tuple[int, int]:
@@ -444,7 +468,9 @@ def load_nplus1_model(
 ):
     """Load any converted nplus1-moe directory (dense_weights.safetensors + experts_*.bin)."""
     model_dir = Path(model_dir)
-    if mode == "4p1":
+    if mode == "16p1":
+        matches = sorted(model_dir.glob("*16p1bit*.bin"))
+    elif mode == "4p1":
         matches = sorted(model_dir.glob("*4p1bit*.bin"))
     else:
         matches = sorted(model_dir.glob("*2p1bit*.bin"))
@@ -481,9 +507,17 @@ def load_nplus1_model(
             return {"group_size": 64, "bits": 8}
         return True
 
-    nn.quantize(model, group_size=q_cfg["group_size"], bits=q_cfg["bits"], class_predicate=_quant_pred)
-    store = Q4P1SSDStore(pack_path, nocache=True, io_threads=io_threads) if mode == "4p1" else Q2P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
-    cls = FastSlab4P1MoE if mode == "4p1" else FastSlab2P1MoE
+    if quant_prefixes:
+        nn.quantize(model, group_size=q_cfg["group_size"], bits=q_cfg["bits"], class_predicate=_quant_pred)
+    if mode == "16p1":
+        store = Q16P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        cls = FastSlab16P1MoE
+    elif mode == "4p1":
+        store = Q4P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        cls = FastSlab4P1MoE
+    else:
+        store = Q2P1SSDStore(pack_path, nocache=True, io_threads=io_threads)
+        cls = FastSlab2P1MoE
 
     num_experts = tc["num_experts"]
     model.load_weights(list(dense_weights.items()), strict=False)

@@ -83,7 +83,7 @@ class NPlus1Engine:
     def __init__(
         self,
         model_dir: str | Path,
-        bits: Literal["2p1", "4p1"] = "2p1",
+        bits: Literal["2p1", "4p1", "16p1"] = "2p1",
         max_um_gb: float = 12.0,
         top_p: float = 0.85,
         min_k: int = 4,

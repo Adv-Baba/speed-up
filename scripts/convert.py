@@ -62,6 +62,11 @@ from nplus1_moe.q4p1 import (
     Q4P1PacketLayout,
     quantize_4p1bit_sorted,
 )
+from nplus1_moe.q16p1 import (
+    MAGIC_16P1,
+    Q16P1PacketLayout,
+    quantize_16p1bit_sorted,
+)
 
 
 def _fetch_file(repo: str, filename: str, dest: Path) -> bool:
@@ -131,7 +136,12 @@ def _dequant(tensors: dict[str, mx.array], prefix: str, bits: int, group_size: i
 
 
 def _build_layout_and_header(bits: str, k_active: int, total_slots: int, d_model: int, d_ff: int, out_dir: Path, lsb_rank: int = 16):
-    if bits == "4p1":
+    if bits == "16p1":
+        layout = Q16P1PacketLayout.build(d_model, d_ff)
+        pack_path = out_dir / "experts_16p1bit_k16.bin"
+        header = bytearray(HEADER_SIZE)
+        header[:28] = struct.pack("<8sIIIII", MAGIC_16P1, 1, total_slots, d_model, d_ff, layout.aligned_bytes)
+    elif bits == "4p1":
         layout = Q4P1PacketLayout.build(d_model, d_ff)
         pack_path = out_dir / "experts_4p1bit_k16.bin"
         header = bytearray(HEADER_SIZE)
@@ -158,7 +168,16 @@ def _build_layout_and_header(bits: str, k_active: int, total_slots: int, d_model
 
 
 def _encode_packet(bits: str, k_active: int, layout, wg_np: np.ndarray, wu_np: np.ndarray, wd_np: np.ndarray, lsb_rank: int = 16) -> bytes:
-    if bits == "4p1":
+    if bits == "16p1":
+        gm, gv = quantize_16p1bit_sorted(wg_np, 16)
+        um, uv = quantize_16p1bit_sorted(wu_np, 16)
+        dm, dv = quantize_16p1bit_sorted(wd_np, 16)
+        tmap = {
+            "gate_mask": gm, "gate_val": gv,
+            "up_mask": um,   "up_val": uv,
+            "down_mask": dm, "down_val": dv,
+        }
+    elif bits == "4p1":
         gm, gv, gsc = quantize_4p1bit_sorted(wg_np, 16)
         um, uv, usc = quantize_4p1bit_sorted(wu_np, 16)
         dm, dv, dsc = quantize_4p1bit_sorted(wd_np, 16)
@@ -346,7 +365,10 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
     d_model = tc["hidden_size"]
     d_ff = tc["moe_intermediate_size"]
 
-    sample_key = next(k for k in wm if ".layers.0." in k)
+    sample_key = next(
+        k for k in wm
+        if ".layers.0." in k and not k.startswith(("mtp.", "model.mtp."))
+    )
     layer_root = sample_key.split(".layers.0.")[0] + ".layers."
     total_slots = num_layers * num_experts
 
@@ -393,12 +415,34 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
                         dense_weights[k] = v
 
         sw = f"{lp}mlp.switch_mlp"
-        wg_all = _dequant(layer_tensors, f"{sw}.gate_proj", src_bits, group_size).astype(mx.float32)
-        wu_all = _dequant(layer_tensors, f"{sw}.up_proj", src_bits, group_size).astype(mx.float32)
-        wd_all = _dequant(layer_tensors, f"{sw}.down_proj", src_bits, group_size).astype(mx.float32)
-        mx.eval(wg_all, wu_all, wd_all)
-
-        wg_np, wu_np, wd_np = np.asarray(wg_all), np.asarray(wu_all), np.asarray(wd_all)
+        exp = f"{lp}mlp.experts"
+        if f"{sw}.gate_proj.weight" in layer_tensors:
+            wg_all = _dequant(layer_tensors, f"{sw}.gate_proj", src_bits, group_size).astype(mx.float32)
+            wu_all = _dequant(layer_tensors, f"{sw}.up_proj", src_bits, group_size).astype(mx.float32)
+            wd_all = _dequant(layer_tensors, f"{sw}.down_proj", src_bits, group_size).astype(mx.float32)
+            mx.eval(wg_all, wu_all, wd_all)
+            wg_np, wu_np, wd_np = np.asarray(wg_all), np.asarray(wu_all), np.asarray(wd_all)
+        elif f"{exp}.gate_up_proj" in layer_tensors:
+            wgu = layer_tensors[f"{exp}.gate_up_proj"].astype(mx.float32)
+            wd_all = layer_tensors[f"{exp}.down_proj"].astype(mx.float32)
+            mid = wgu.shape[-2] // 2
+            wg_all, wu_all = wgu[:, :mid, :], wgu[:, mid:, :]
+            mx.eval(wg_all, wu_all, wd_all)
+            wg_np, wu_np, wd_np = np.asarray(wg_all), np.asarray(wu_all), np.asarray(wd_all)
+        elif f"{exp}.0.gate_proj.weight" in layer_tensors:
+            wg_list, wu_list, wd_list = [], [], []
+            for eid in range(num_experts):
+                ep = f"{exp}.{eid}"
+                wg_list.append(_dequant(layer_tensors, f"{ep}.gate_proj", src_bits, group_size).astype(mx.float32))
+                wu_list.append(_dequant(layer_tensors, f"{ep}.up_proj", src_bits, group_size).astype(mx.float32))
+                wd_list.append(_dequant(layer_tensors, f"{ep}.down_proj", src_bits, group_size).astype(mx.float32))
+            wg_all, wu_all, wd_all = mx.stack(wg_list), mx.stack(wu_list), mx.stack(wd_list)
+            mx.eval(wg_all, wu_all, wd_all)
+            wg_np, wu_np, wd_np = np.asarray(wg_all), np.asarray(wu_all), np.asarray(wd_all)
+        else:
+            raise KeyError(
+                f"Unrecognized MoE expert tensor layout in layer {l}. Keys: {sorted(layer_tensors.keys())[:8]}"
+            )
         tasks = [(eid, wg_np[eid], wu_np[eid], wd_np[eid]) for eid in range(num_experts)]
         for eid, pkt in pool.map(_encode_one, tasks):
             os.pwrite(fd, pkt, HEADER_SIZE + (l * num_experts + eid) * layout.aligned_bytes)
@@ -417,7 +461,7 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
 
     for sh in sorted(extra_shards):
         for k, v in _get_shard(sh).items():
-            if not k.startswith(layer_root):
+            if not k.startswith(layer_root) and not k.startswith(("mtp.", "model.mtp.")):
                 dense_weights[k] = v
         sp, _ = shard_cache.pop(sh)
         if args.delete_shards:
@@ -451,17 +495,17 @@ def main():
     parser.add_argument("--gguf", default=None, help="Local .gguf file, directory of shards, or glob pattern")
     parser.add_argument("--gguf-pattern", default=None, help="Substring to select GGUF file(s) from a HF GGUF repo (e.g. Q4_K_M)")
     parser.add_argument("--out-dir", default="./models/qwen3-next-80b")
-    parser.add_argument("--bits", default="2p1", choices=["2p1", "3p1", "4p1"], help="2p1 (2.0 bpw), 3p1 (dynamic-LSB ~2.2 bpw), or 4p1 (3.0 bpw)")
+    parser.add_argument("--bits", default="2p1", choices=["2p1", "3p1", "4p1", "16p1"], help="2p1 (2.0 bpw), 3p1 (dynamic-LSB ~2.2 bpw), 4p1 (3.0 bpw), or 16p1 (9.0 bpw lossless FP16)")
     parser.add_argument("--lsb-rank", type=int, default=16, help="Context-driven dynamic LSB rank for --bits 3p1")
     parser.add_argument("--k-active", type=int, default=16, choices=[8, 16], help="Active True weights per 32 (16 = 50% skip)")
     parser.add_argument("--max-layers", type=int, default=0, help="0 = all layers")
     parser.add_argument("--delete-shards", action="store_true", help="Delete downloaded HF shards right after encoding")
-    parser.add_argument("--skip-dense", action="store_true", help="(GGUF mode) Only write the 2+1/4+1 expert packfile")
+    parser.add_argument("--skip-dense", action="store_true", help="(GGUF mode) Only write the 2+1/4+1/16+1 expert packfile")
     parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
 
-    if args.bits == "4p1" and args.k_active != 16:
-        raise ValueError("4+1-bit currently supports --k-active 16 (50% skip, 3.0 bpw).")
+    if args.bits in ("4p1", "16p1") and args.k_active != 16:
+        raise ValueError(f"{args.bits} currently supports --k-active 16 (50% skip).")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
