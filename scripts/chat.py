@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import resource
 import select
 import sys
@@ -112,6 +113,63 @@ class TerminalChatInput:
                     pass
 
 
+_FOLLOWUP_CUES = frozenset({
+    "it", "this", "that", "these", "those", "above", "previous", "earlier",
+    "fix", "update", "modify", "change", "add", "now", "also", "continue",
+    "more", "explain", "why", "again", "same", "test", "run", "refactor",
+})
+_STOPWORDS = frozenset({
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with",
+    "is", "are", "be", "from", "by", "as", "at", "can", "you", "me", "my",
+    "write", "create", "make", "build", "implement", "design", "give", "show",
+    "using", "use", "python", "code", "script", "only", "single", "complete",
+})
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_]{3,}", text.lower()) if w not in _STOPWORDS}
+
+
+def _manage_history(
+    history: list[dict[str, str]],
+    new_prompt: str,
+    tokenizer,
+    max_history_tokens: int,
+) -> tuple[list[dict[str, str]], str | None]:
+    """Universally prevent multi-turn context bloat & OOM on unrelated task switches."""
+    has_sys = bool(history and history[0]["role"] == "system")
+    sys_prefix = history[:1] if has_sys else []
+    turns = history[1:] if has_sys else list(history)
+    if not turns:
+        return history, None
+
+    # Estimate current history token length
+    hist_text = "\n".join(m["content"] for m in turns)
+    hist_tokens = len(tokenizer.encode(hist_text)) if hasattr(tokenizer, "encode") else len(hist_text) // 4
+
+    # 1. Detect clear switch to an unrelated standalone task when prior context is large
+    if hist_tokens > 512:
+        new_words_all = set(re.findall(r"[a-z0-9_]+", new_prompt.lower()))
+        has_followup = bool(new_words_all & _FOLLOWUP_CUES)
+        new_content = _content_words(new_prompt)
+        prev_user = next((m["content"] for m in reversed(turns) if m["role"] == "user"), "")
+        prev_content = _content_words(prev_user)
+        if not has_followup and len(new_content) >= 4 and len(new_content & prev_content) == 0:
+            return sys_prefix, "Auto-context: detected new unrelated task — cleared old history (GPU slab stays warm)"
+
+    # 2. Enforce sliding max_history_tokens budget by dropping oldest turn pairs
+    dropped = 0
+    while len(turns) >= 2 and hist_tokens > max_history_tokens:
+        turns = turns[2:]
+        dropped += 1
+        hist_text = "\n".join(m["content"] for m in turns)
+        hist_tokens = len(tokenizer.encode(hist_text)) if hasattr(tokenizer, "encode") else len(hist_text) // 4
+
+    if dropped:
+        return sys_prefix + turns, f"Auto-context: trimmed {dropped} oldest turn(s) to stay within {max_history_tokens}-token budget"
+    return sys_prefix + turns, None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Interactive Chat for nplus1-moe (2+1-bit & 4+1-bit)")
     parser.add_argument("--model-dir", required=True, help="Directory created by one-time scripts/convert.py")
@@ -120,6 +178,7 @@ def main():
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
     parser.add_argument("--max-um-gb", type=float, default=12.0, help="Hard Unified Memory cap for expert slab (GB)")
+    parser.add_argument("--max-history-tokens", type=int, default=2048, help="Auto-trim old turns beyond this token budget")
     parser.add_argument("--system", default="You are a helpful, concise AI assistant.")
     args = parser.parse_args()
 
@@ -131,7 +190,7 @@ def main():
     model, tokenizer, store, moes, total_experts = load_nplus1_model(
         args.model_dir, mode=args.bits, top_p=args.top_p, min_k=args.min_k
     )
-    max_per_layer, flush_n = configure_dynamic_slab(moes, store, args.max_um_gb)
+    max_per_layer, flush_n = configure_dynamic_slab(moes, store, args.max_um_gb, model=model)
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s! "
         f"(RAM cap: {max_per_layer} experts/layer ~{args.max_um_gb:.1f} GB | dynamic flush every {flush_n} misses/layer). "
@@ -169,6 +228,9 @@ def main():
                 )
                 continue
 
+            history, ctx_note = _manage_history(history, user_input, tokenizer, args.max_history_tokens)
+            if ctx_note:
+                print(f"[{ctx_note}]")
             history.append({"role": "user", "content": user_input})
             prompt_text = (
                 tokenizer.apply_chat_template(history, tokenize=False, add_generation_prompt=True)
@@ -182,7 +244,9 @@ def main():
             t_start = None
             cancelled = False
             try:
-                for resp in stream_generate(model, tokenizer, prompt=prompt_text, max_tokens=args.max_tokens):
+                for resp in stream_generate(
+                    model, tokenizer, prompt=prompt_text, max_tokens=args.max_tokens, prefill_step_size=256
+                ):
                     if t_start is None:
                         t_start = time.perf_counter()
                         store.reset_stats()

@@ -388,15 +388,39 @@ class FastSlab4P1MoE(FastSlab2P1MoE):
         return q4p1_batched_matvec(x_sel, m, v, s)
 
 
-def configure_dynamic_slab(moes, store, max_um_gb: float) -> tuple[int, int]:
+def configure_dynamic_slab(moes, store, max_um_gb: float, model=None) -> tuple[int, int]:
     """Compute per-layer LRU slab capacity and dynamic flush threshold N from model size & RAM cap.
 
-    Staging budget = min(10% of max_um_gb, 1 GB).
-    flush_every_n  = clamp(staging_budget // (num_layers * expert_bytes), 4, 32).
+    Automatically clamps max_um_gb to Metal's recommended working set minus dense weights and
+    a 6 GB activation/prefill safety buffer so multi-turn chats never hit Metal OOM.
     """
+    effective_gb = float(max_um_gb)
+    try:
+        info = mx.device_info()
+        rec_bytes = int(info.get("max_recommended_working_set_size", 0))
+        if rec_bytes > 0:
+            dense_bytes = 0
+            if model is not None:
+                from mlx.utils import tree_reduce
+                dense_bytes = tree_reduce(
+                    lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc,
+                    model.parameters(),
+                    0,
+                )
+            headroom_bytes = 6 * (1024**3)
+            safe_gb = max(2.0, (rec_bytes - dense_bytes - headroom_bytes) / (1024**3))
+            if effective_gb > safe_gb:
+                print(
+                    f"[Memory Guard] Clamping slab cap from {effective_gb:.1f} GB -> {safe_gb:.1f} GB "
+                    f"(Metal limit {rec_bytes / (1024**3):.1f} GB - dense {dense_bytes / (1024**3):.1f} GB - 6.0 GB headroom)"
+                )
+                effective_gb = safe_gb
+    except Exception:
+        pass
+
     num_layers = max(len(moes), 1)
     expert_bytes = max(store.layout.raw_bytes, 1)
-    total_budget = int(max_um_gb * (1024**3))
+    total_budget = int(effective_gb * (1024**3))
     max_per_layer = max(8, total_budget // (num_layers * expert_bytes))
     staging_budget = min(int(0.10 * total_budget), 1024 * 1024 * 1024)
     flush_every_n = max(4, min(32, staging_budget // (num_layers * expert_bytes)))

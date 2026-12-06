@@ -109,7 +109,7 @@ class NPlus1Engine:
         )
         self.load_seconds = time.perf_counter() - t0
         self._max_per_layer, self.flush_every_n = configure_dynamic_slab(
-            self.moes, self.store, self.max_um_gb
+            self.moes, self.store, self.max_um_gb, model=self.model
         )
 
     def __enter__(self) -> "NPlus1Engine":
@@ -184,7 +184,7 @@ class NPlus1Engine:
             raise RuntimeError("NPlus1Engine has been closed.")
 
         sampler = _build_sampler(temperature=temperature, top_p=sampling_top_p)
-        kwargs = {"prompt": prompt_text, "max_tokens": int(max_tokens)}
+        kwargs = {"prompt": prompt_text, "max_tokens": int(max_tokens), "prefill_step_size": 256}
         if sampler is not None:
             kwargs["sampler"] = sampler
 
@@ -223,7 +223,7 @@ class NPlus1Engine:
             raise RuntimeError("NPlus1Engine has been closed.")
 
         sampler = _build_sampler(temperature=temperature, top_p=sampling_top_p)
-        kwargs = {"prompt": prompt_text, "max_tokens": int(max_tokens)}
+        kwargs = {"prompt": prompt_text, "max_tokens": int(max_tokens), "prefill_step_size": 256}
         if sampler is not None:
             kwargs["sampler"] = sampler
 

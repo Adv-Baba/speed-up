@@ -244,31 +244,36 @@ class _DeepSeek4Compressor(nn.Module):
             out = _apply_rope(out, rope, rope_dim=self.rope_dim, offset=0, scale=r)
             return out, kv_state, score_state
 
-        # Incremental decode (s == 1)
-        pos_in_grp = start_pos % r
-        sc_t = score[:, 0] + self.ape[pos_in_grp]
-        slot = (r + pos_in_grp) if self.overlap else pos_in_grp
-        kv_state[:, slot, :] = kv[:, 0]
-        score_state[:, slot, :] = sc_t
+        # Incremental decode or chunked prefill (start_pos > 0, s >= 1)
+        outs = []
+        for t in range(s):
+            pos = start_pos + t
+            pos_in_grp = pos % r
+            sc_t = score[:, t] + self.ape[pos_in_grp]
+            slot = (r + pos_in_grp) if self.overlap else pos_in_grp
+            kv_state[:, slot, :] = kv[:, t]
+            score_state[:, slot, :] = sc_t
 
-        if (start_pos + 1) % r != 0:
+            if (pos + 1) % r == 0:
+                if self.overlap:
+                    kv_win = mx.concatenate([kv_state[:, :r, :d], kv_state[:, r:, d:]], axis=1)
+                    sc_win = mx.concatenate([score_state[:, :r, :d], score_state[:, r:, d:]], axis=1)
+                    o = mx.sum(kv_win * mx.softmax(sc_win, axis=1), axis=1, keepdims=True)
+                    kv_state = mx.concatenate([kv_state[:, r:], mx.zeros((b, r, coff * d), dtype=mx.float32)], axis=1)
+                    score_state = mx.concatenate([score_state[:, r:], mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)], axis=1)
+                else:
+                    o = mx.sum(kv_state * mx.softmax(score_state, axis=1), axis=1, keepdims=True)
+                    kv_state = mx.zeros((b, r, coff * d), dtype=mx.float32)
+                    score_state = mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)
+
+                o = self.norm(o.astype(x.dtype))
+                grp_pos = pos + 1 - r
+                o = _apply_rope(o, rope, rope_dim=self.rope_dim, offset=grp_pos, scale=1.0)
+                outs.append(o)
+
+        if not outs:
             return None, kv_state, score_state
-
-        if self.overlap:
-            kv_win = mx.concatenate([kv_state[:, :r, :d], kv_state[:, r:, d:]], axis=1)
-            sc_win = mx.concatenate([score_state[:, :r, :d], score_state[:, r:, d:]], axis=1)
-            out = mx.sum(kv_win * mx.softmax(sc_win, axis=1), axis=1, keepdims=True)
-            kv_state = mx.concatenate([kv_state[:, r:], mx.zeros((b, r, coff * d), dtype=mx.float32)], axis=1)
-            score_state = mx.concatenate([score_state[:, r:], mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)], axis=1)
-        else:
-            out = mx.sum(kv_state * mx.softmax(score_state, axis=1), axis=1, keepdims=True)
-            kv_state = mx.zeros((b, r, coff * d), dtype=mx.float32)
-            score_state = mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)
-
-        out = self.norm(out.astype(x.dtype))
-        grp_pos = start_pos + 1 - r
-        out = _apply_rope(out, rope, rope_dim=self.rope_dim, offset=grp_pos, scale=1.0)
-        return out, kv_state, score_state
+        return (outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=1)), kv_state, score_state
 
 
 class _DeepSeek4Indexer(nn.Module):
