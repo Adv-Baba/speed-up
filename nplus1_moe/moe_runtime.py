@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import time
 from pathlib import Path
@@ -39,7 +40,7 @@ class _BaseFastSlabMoE(nn.Module):
         self.top_p = top_p
         self.min_k = min_k
 
-        self.eid_to_slot: dict[int, int] = {}
+        self.eid_to_slot: OrderedDict[int, int] = OrderedDict()
         self._slabs: list[mx.array] | None = None
         self._pending: dict[int, tuple[mx.array, ...]] = {}
         self._count = 0
@@ -57,32 +58,58 @@ class _BaseFastSlabMoE(nn.Module):
         return self._count + len(self._pending)
 
     def flush_pending_to_slab(self, max_slab_experts: int = 0):
-        """Promote pending experts into the contiguous GPU slab and enforce hard RAM cap."""
+        """Promote pending experts into the contiguous GPU slab using true O(1) LRU in-place slot replacement."""
         if not self._pending:
             return
+        if max_slab_experts <= 0:
+            max_slab_experts = self.max_slab_experts
+
         eids = list(self._pending.keys())
-        new_tensors = [mx.stack([self._pending[e][i] for e in eids], axis=0) for i in range(9)]
+        # Cap batch to max_slab_experts (keep most recent)
+        if max_slab_experts > 0 and len(eids) > max_slab_experts:
+            eids = eids[-max_slab_experts:]
+
         if self._slabs is None:
+            new_tensors = [mx.stack([self._pending[e][i] for e in eids], axis=0) for i in range(9)]
             self._slabs = new_tensors
             for idx, eid in enumerate(eids):
                 self.eid_to_slot[eid] = idx
             self._count = len(eids)
-        else:
+            self._pending.clear()
+            mx.eval(*self._slabs)
+            return
+
+        # How many free slots can we grow before hitting max_slab_experts?
+        free_room = max(0, max_slab_experts - self._count) if max_slab_experts > 0 else len(eids)
+        grow_eids = eids[:free_room]
+        repl_eids = eids[free_room:]
+
+        if grow_eids:
             start = self._count
-            self._slabs = [mx.concatenate([old, new], axis=0) for old, new in zip(self._slabs, new_tensors)]
-            for offset, eid in enumerate(eids):
+            grow_t = [mx.stack([self._pending[e][i] for e in grow_eids], axis=0) for i in range(9)]
+            self._slabs = [mx.concatenate([old, new], axis=0) for old, new in zip(self._slabs, grow_t)]
+            for offset, eid in enumerate(grow_eids):
                 self.eid_to_slot[eid] = start + offset
-            self._count += len(eids)
+            self._count += len(grow_eids)
+
+        if repl_eids:
+            # Evict the true Least-Recently-Used slots and overwrite them in-place!
+            victim_slots = []
+            for eid in repl_eids:
+                _old_eid, slot = self.eid_to_slot.popitem(last=False)
+                self.eid_to_slot[eid] = slot
+                victim_slots.append(slot)
+            slot_arr = mx.array(victim_slots, dtype=mx.int32)
+            for i in range(9):
+                upd = mx.stack([self._pending[e][i] for e in repl_eids], axis=0)
+                if self._slabs[i].dtype == mx.uint64:
+                    s32 = self._slabs[i].view(mx.uint32)
+                    s32[slot_arr] = upd.view(mx.uint32)
+                    self._slabs[i] = s32.view(mx.uint64)
+                else:
+                    self._slabs[i][slot_arr] = upd
+
         self._pending.clear()
-
-        if max_slab_experts <= 0:
-            max_slab_experts = self.max_slab_experts
-        if max_slab_experts > 0 and self._count > max_slab_experts:
-            drop = self._count - max_slab_experts
-            self._slabs = [t[drop:] for t in self._slabs]
-            self.eid_to_slot = {eid: slot - drop for eid, slot in self.eid_to_slot.items() if slot >= drop}
-            self._count = max_slab_experts
-
         mx.eval(*self._slabs)
 
     def _ensure_loaded(self, eids: list[int], into_slab: bool = False):
@@ -110,7 +137,7 @@ class _BaseFastSlabMoE(nn.Module):
 
     def _maybe_flush_after_step(self):
         if self.max_slab_experts > 0:
-            max_pend = max(4, min(16, int((32 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1))))
+            max_pend = max(8, min(24, int((96 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1))))
             if len(self._pending) >= max_pend:
                 self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
                 mx.clear_cache()
@@ -169,7 +196,10 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
             eids = [int(i) for i in inds[0].tolist()]
             w_list = [float(v) for v in weights[0].tolist()]
             for e in eids:
-                if e in self.eid_to_slot or e in self._pending:
+                if e in self.eid_to_slot:
+                    self.eid_to_slot.move_to_end(e)
+                    self.decode_hits += 1
+                elif e in self._pending:
                     self.decode_hits += 1
                 else:
                     self.decode_misses += 1
@@ -197,8 +227,9 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 ).astype(mx.float32)
 
             out = y_total.reshape(1, D).astype(orig_dtype)
-            mx.eval(out)
-            self._maybe_flush_after_step()
+            if self.max_slab_experts > 0 and len(self._pending) >= max(8, min(24, int((96 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1)))):
+                mx.eval(out)
+                self._maybe_flush_after_step()
             return out
 
         # Prefill path: stream each unique expert without exceeding max_slab_experts!
@@ -251,7 +282,10 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         if B == 1 and L == 1:
             eids, w_list = self._select_decode_experts(logits[0, 0])
             for e in eids:
-                if e in self.eid_to_slot or e in self._pending:
+                if e in self.eid_to_slot:
+                    self.eid_to_slot.move_to_end(e)
+                    self.decode_hits += 1
+                elif e in self._pending:
                     self.decode_hits += 1
                 else:
                     self.decode_misses += 1

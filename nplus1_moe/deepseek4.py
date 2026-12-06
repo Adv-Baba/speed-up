@@ -243,6 +243,8 @@ class _DeepSeek4MoE(nn.Module):
         self.norm_topk_prob = cfg.get("norm_topk_prob", True)
         self.route_scale = cfg.get("routed_scaling_factor", 1.5)
         self.scoring_func = cfg.get("scoring_func", "sqrtsoftplus")
+        self.top_p = top_p
+        self.min_k = min(min_k, self.top_k)
 
         self.gate_weight = weights[f"{p}.ffn_gate_inp.weight"].astype(mx.float32)
         self.exp_bias = weights.get(f"{p}.exp_probs_b.bias")
@@ -315,6 +317,25 @@ class _DeepSeek4MoE(nn.Module):
         w = mx.take_along_axis(scores, chosen, axis=-1)
         if self.norm_topk_prob and self.top_k > 1:
             w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20)
+
+        # Dynamic top_p expert pruning during single-token decode (cuts tail SSD misses)
+        if flat_x.shape[0] == 1 and self.top_p < 1.0 and self.min_k < self.top_k and self.tid2eid is None:
+            mx.eval(chosen, w)
+            eids = chosen[0].tolist()
+            ws = w[0].tolist()
+            order = sorted(range(len(ws)), key=lambda i: ws[i], reverse=True)
+            kept_e, kept_w = [], []
+            cum = 0.0
+            for pos in order:
+                kept_e.append(eids[pos])
+                kept_w.append(float(ws[pos]))
+                cum += float(ws[pos])
+                if len(kept_e) >= self.min_k and cum >= self.top_p:
+                    break
+            w_sum = sum(kept_w) + 1e-9
+            chosen = mx.array([kept_e], dtype=mx.int32)
+            w = mx.array([[v / w_sum for v in kept_w]], dtype=mx.float32)
+
         return chosen, (w * self.route_scale).astype(flat_x.dtype)
 
     def __call__(self, x: mx.array, input_ids: Optional[mx.array] = None) -> mx.array:
