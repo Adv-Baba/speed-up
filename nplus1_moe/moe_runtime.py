@@ -45,6 +45,7 @@ class _BaseFastSlabMoE(nn.Module):
         self._pending: dict[int, tuple[mx.array, ...]] = {}
         self._count = 0
         self.max_slab_experts = 0
+        self.flush_pending_threshold = 0
 
         self.decode_hits = 0
         self.decode_misses = 0
@@ -136,11 +137,9 @@ class _BaseFastSlabMoE(nn.Module):
             self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
 
     def _maybe_flush_after_step(self):
-        if self.max_slab_experts > 0:
-            max_pend = max(8, min(24, int((96 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1))))
-            if len(self._pending) >= max_pend:
-                self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
-                mx.clear_cache()
+        if self.flush_pending_threshold > 0 and len(self._pending) >= self.flush_pending_threshold:
+            self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
+            mx.clear_cache()
 
     def _select_decode_experts(self, logits_1d: mx.array) -> tuple[list[int], list[float]]:
         idx = mx.argpartition(-logits_1d, self.top_k - 1)[: self.top_k]
@@ -227,7 +226,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 ).astype(mx.float32)
 
             out = y_total.reshape(1, D).astype(orig_dtype)
-            if self.max_slab_experts > 0 and len(self._pending) >= max(8, min(24, int((96 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1)))):
+            if self.flush_pending_threshold > 0 and len(self._pending) >= self.flush_pending_threshold:
                 mx.eval(out)
                 self._maybe_flush_after_step()
             return out
@@ -310,7 +309,7 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 ).astype(mx.float32)
 
             out = self._add_shared(y_total.reshape(1, 1, D).astype(orig_dtype), x)
-            if self.max_slab_experts > 0 and len(self._pending) >= max(8, min(24, int((96 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1)))):
+            if self.flush_pending_threshold > 0 and len(self._pending) >= self.flush_pending_threshold:
                 mx.eval(out)
                 self._maybe_flush_after_step()
             return out
@@ -334,6 +333,24 @@ class FastSlab4P1MoE(FastSlab2P1MoE):
 
     def _bmv_call(self, x_sel, m, v, s):
         return q4p1_batched_matvec(x_sel, m, v, s)
+
+
+def configure_dynamic_slab(moes, store, max_um_gb: float) -> tuple[int, int]:
+    """Compute per-layer LRU slab capacity and dynamic flush threshold N from model size & RAM cap.
+
+    Staging budget = min(10% of max_um_gb, 1 GB).
+    flush_every_n  = clamp(staging_budget // (num_layers * expert_bytes), 4, 32).
+    """
+    num_layers = max(len(moes), 1)
+    expert_bytes = max(store.layout.raw_bytes, 1)
+    total_budget = int(max_um_gb * (1024**3))
+    max_per_layer = max(8, total_budget // (num_layers * expert_bytes))
+    staging_budget = min(int(0.10 * total_budget), 1024 * 1024 * 1024)
+    flush_every_n = max(4, min(32, staging_budget // (num_layers * expert_bytes)))
+    for m in moes:
+        m.max_slab_experts = max_per_layer
+        m.flush_pending_threshold = flush_every_n
+    return max_per_layer, flush_every_n
 
 
 def load_nplus1_model(

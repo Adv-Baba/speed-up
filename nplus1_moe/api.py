@@ -21,7 +21,7 @@ from typing import Iterator, Literal, Sequence
 import mlx.core as mx
 from mlx_lm.generate import stream_generate
 
-from .moe_runtime import load_nplus1_model
+from .moe_runtime import configure_dynamic_slab, load_nplus1_model
 
 
 @dataclass
@@ -108,12 +108,9 @@ class NPlus1Engine:
             io_threads=io_threads,
         )
         self.load_seconds = time.perf_counter() - t0
-        self._max_per_layer = max(
-            16,
-            int((self.max_um_gb * (1024**3)) // max(len(self.moes) * self.store.layout.raw_bytes, 1)),
+        self._max_per_layer, self.flush_every_n = configure_dynamic_slab(
+            self.moes, self.store, self.max_um_gb
         )
-        for m in self.moes:
-            m.max_slab_experts = self._max_per_layer
 
     def __enter__(self) -> "NPlus1Engine":
         return self
@@ -211,8 +208,6 @@ class NPlus1Engine:
                                 yield delta
                             break
                     yield chunk
-                    if gen % 64 == 0:
-                        self._flush_slabs(only_heavy=True)
             finally:
                 self._flush_slabs(only_heavy=False)
 
@@ -256,8 +251,6 @@ class NPlus1Engine:
                             hit_stop = True
                             finish_reason = "stop"
                             break
-                    if gen % 64 == 0:
-                        self._flush_slabs(only_heavy=True)
                 else:
                     if gen < max_tokens:
                         finish_reason = "stop"

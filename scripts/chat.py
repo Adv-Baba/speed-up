@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mlx.core as mx
 from mlx_lm.generate import stream_generate
 
-from nplus1_moe import load_nplus1_model
+from nplus1_moe import configure_dynamic_slab, load_nplus1_model
 
 
 class TerminalChatInput:
@@ -131,12 +131,11 @@ def main():
     model, tokenizer, store, moes, total_experts = load_nplus1_model(
         args.model_dir, mode=args.bits, top_p=args.top_p, min_k=args.min_k
     )
-    max_per_layer = max(16, int((args.max_um_gb * (1024**3)) // (len(moes) * store.layout.raw_bytes)))
-    for m in moes:
-        m.max_slab_experts = max_per_layer
+    max_per_layer, flush_n = configure_dynamic_slab(moes, store, args.max_um_gb)
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s! "
-        f"(RAM cap: {max_per_layer} experts/layer ~{args.max_um_gb:.1f} GB). Type /clear, /stats, or /quit.\n"
+        f"(RAM cap: {max_per_layer} experts/layer ~{args.max_um_gb:.1f} GB | dynamic flush every {flush_n} misses/layer). "
+        f"Type /clear, /stats, or /quit.\n"
     )
 
     history: list[dict[str, str]] = [{"role": "system", "content": args.system}] if args.system else []
@@ -192,14 +191,6 @@ def main():
                     print(resp.text, end="", flush=True)
                     reply_chunks.append(resp.text)
                     gen += 1
-                    if gen % 16 == 0:
-                        flushed = False
-                        for m in moes:
-                            if len(m._pending) >= 4:
-                                m.flush_pending_to_slab(max_slab_experts=max_per_layer)
-                                flushed = True
-                        if flushed:
-                            mx.clear_cache()
             except KeyboardInterrupt:
                 cancelled = True
                 print("\n[Generation cancelled]")

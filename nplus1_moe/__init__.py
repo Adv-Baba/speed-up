@@ -14,7 +14,7 @@ from .q4p1 import (
     q4p1_fused_moe_forward,
     quantize_4p1bit_sorted,
 )
-from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE, load_nplus1_model
+from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE, configure_dynamic_slab, load_nplus1_model
 from .api import EngineStats, GenerationResult, NPlus1Engine
 from .gguf_reader import GGUFReader, GGUFTensorInfo, dequantize_ggml
 
@@ -31,6 +31,7 @@ __all__ = [
     "quantize_4p1bit_sorted",
     "FastSlab2P1MoE",
     "FastSlab4P1MoE",
+    "configure_dynamic_slab",
     "load_nplus1_model",
     "NPlus1Engine",
     "GenerationResult",
