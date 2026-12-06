@@ -148,6 +148,67 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
     def _bmv_call(self, x_sel, m, v, s):
         return q2p1_batched_matvec(x_sel, m, v, s, self.store.lut)  # type: ignore[union-attr]
 
+    def forward_routed(self, x_flat: mx.array, inds: mx.array, weights: mx.array) -> mx.array:
+        """Execute pre-routed experts (used by custom architectures like DeepSeek-V4)."""
+        orig_dtype = x_flat.dtype
+        T, D = x_flat.shape
+        K = inds.shape[-1]
+        mx.eval(inds, weights)
+
+        if T == 1:
+            eids = [int(i) for i in inds[0].tolist()]
+            w_list = [float(v) for v in weights[0].tolist()]
+            for e in eids:
+                if e in self.eid_to_slot or e in self._pending:
+                    self.decode_hits += 1
+                else:
+                    self.decode_misses += 1
+            self._ensure_loaded(eids, into_slab=False)
+
+            slab_eids = [e for e in eids if e in self.eid_to_slot]
+            pend_eids = [e for e in eids if e not in self.eid_to_slot]
+            w_map = dict(zip(eids, w_list))
+            x_1d = x_flat.reshape(D).astype(mx.float16)
+            y_total = mx.zeros((D,), dtype=mx.float32)
+
+            if slab_eids and self._slabs is not None:
+                slot_ids = mx.array([self.eid_to_slot[e] for e in slab_eids], dtype=mx.int32)
+                w_slab = mx.array([w_map[e] for e in slab_eids], dtype=mx.float32)
+                y_total = y_total + self._fused_call(x_1d, slot_ids, w_slab, self._slabs).astype(mx.float32)
+
+            if pend_eids:
+                Kp = len(pend_eids)
+                pend_t = [mx.stack([self._pending[e][i] for e in pend_eids], axis=0) for i in range(9)]
+                y_total = y_total + self._fused_call(
+                    x_1d,
+                    mx.arange(Kp, dtype=mx.int32),
+                    mx.array([w_map[e] for e in pend_eids], dtype=mx.float32),
+                    pend_t,
+                ).astype(mx.float32)
+
+            return y_total.reshape(1, D).astype(orig_dtype)
+
+        # Prefill path
+        idx_np = np.asarray(inds).reshape(T, K)
+        unique_eids = sorted({int(e) for e in idx_np.ravel()})
+        self._ensure_loaded(unique_eids, into_slab=True)
+
+        gm, gv, gs, um, uv, us, dm, dv, ds = self._slabs  # type: ignore[misc]
+        x_f16 = x_flat.astype(mx.float16)
+        out_np = np.zeros((T, K, D), dtype=np.float16)
+        for eid in unique_eids:
+            tok_pos, k_pos = np.where(idx_np == eid)
+            n_sel = len(tok_pos)
+            s = self.eid_to_slot[eid]
+            x_sel = x_f16[mx.array(tok_pos.astype(np.int32))]
+            g = self._bmv_call(x_sel, mx.broadcast_to(gm[s : s + 1], (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv[s : s + 1], (n_sel,) + gv.shape[1:]), mx.broadcast_to(gs[s : s + 1], (n_sel,) + gs.shape[1:]))
+            u = self._bmv_call(x_sel, mx.broadcast_to(um[s : s + 1], (n_sel,) + um.shape[1:]), mx.broadcast_to(uv[s : s + 1], (n_sel,) + uv.shape[1:]), mx.broadcast_to(us[s : s + 1], (n_sel,) + us.shape[1:]))
+            y = self._bmv_call(nn.silu(g) * u, mx.broadcast_to(dm[s : s + 1], (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv[s : s + 1], (n_sel,) + dv.shape[1:]), mx.broadcast_to(ds[s : s + 1], (n_sel,) + ds.shape[1:]))
+            mx.eval(y)
+            out_np[tok_pos, k_pos, :] = np.asarray(y)
+
+        return (mx.array(out_np) * weights[..., None]).sum(axis=-2).astype(orig_dtype)
+
     def __call__(self, x: mx.array) -> mx.array:
         orig_dtype = x.dtype
         B, L, D = x.shape
@@ -240,6 +301,12 @@ def load_nplus1_model(
     pack_path = matches[0]
 
     cfg = json.loads((model_dir / "config.json").read_text())
+    if cfg.get("model_type") == "deepseek_v4":
+        from .deepseek4 import load_deepseek4_nplus1
+
+        return load_deepseek4_nplus1(
+            model_dir, mode=mode, top_p=top_p, min_k=min_k, io_threads=io_threads
+        )
     tc = cfg.get("text_config", cfg)
     model_cls, args_cls = _get_classes(cfg)
     model = model_cls(args_cls.from_dict(cfg))
