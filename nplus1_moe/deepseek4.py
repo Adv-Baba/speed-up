@@ -1,16 +1,16 @@
 """DeepSeek-V4-Flash (`deepseek_v4` / `deepseek4`) MLX runtime with 2+1-bit / 4+1-bit SSD MoE streaming.
 
-Supports GGUF-converted DeepSeek-V4-Flash checkpoints prepared via:
-  1. `scripts/convert.py --repo ...-GGUF --bits 4p1`  (97 GB 4+1-bit expert packfile)
-  2. `scripts/prepare_deepseek4.py --bits 4`          (4.4 GB 4-bit dense core + tokenizer)
-
-Total Unified Memory budget: ~4.4 GB dense core + configurable expert slab (e.g. --max-um-gb 9.5 -> ~13.9 GB total).
+Implements the official DeepSeek-V4-Flash architecture:
+  - Manifold-Constrained Hyper-Connections (mHC) + output_hc
+  - Multi-head Latent Attention with Q-RMSNorm, YaRN RoPE + inverse RoPE, and attention sinks
+  - Long-context Compressed Sparse Attention: overlapping ratio-4 & ratio-128 KV Compressor + Indexer
+  - Hash-MoE routing (`tid2eid`, layers 0..2) + dynamic `sqrtsoftplus` Router (layers 3..42)
+  - 2+1-bit / 4+1-bit Required-Pattern-Only SSD MoE streaming (`FastSlab4P1MoE` / `FastSlab2P1MoE`)
 """
 
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import Optional
 
@@ -32,6 +32,17 @@ from mlx_lm.tokenizer_utils import load as load_tokenizer
 from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE
 from .q2p1 import Q2P1SSDStore
 from .q4p1 import Q4P1SSDStore
+
+
+class _DeepSeek4LayerCache(LayerCache):
+    """Extends LayerCache with incremental Compressor and Indexer state buffers."""
+
+    def __init__(self, window_size: int):
+        super().__init__(window_size)
+        self.comp_kv_state: Optional[mx.array] = None
+        self.comp_score_state: Optional[mx.array] = None
+        self.idx_kv_state: Optional[mx.array] = None
+        self.idx_score_state: Optional[mx.array] = None
 
 
 def _make_linear(weights: dict[str, mx.array], prefix: str, in_dim: int, out_dim: int, bits: int = 4, group_size: int = 64):
@@ -77,7 +88,6 @@ class _GroupQuantizedLinear(nn.Module):
             self.biases = bi.reshape(o_groups, -1, bi.shape[-1])
 
     def __call__(self, x: mx.array) -> mx.array:
-        # x: [B*S, o_groups, in_per_group]
         outs = []
         for g in range(self.o_groups):
             xg = x[:, g, :]
@@ -144,6 +154,177 @@ def _expand(x: mx.array, residual: mx.array, post: mx.array, comb: mx.array) -> 
     return out.astype(residual.dtype)
 
 
+class _DeepSeek4Compressor(nn.Module):
+    """DeepSeek-V4 gated KV Compressor (ratio=4 with overlap=True, or ratio=128 with overlap=False)."""
+
+    def __init__(self, weights: dict[str, mx.array], prefix: str, dim: int, head_dim: int, ratio: int, rope_dim: int, eps: float):
+        super().__init__()
+        self.head_dim = head_dim
+        self.ratio = ratio
+        self.overlap = ratio == 4
+        self.coff = 2 if self.overlap else 1
+        self.rope_dim = rope_dim
+        self.ape = weights[f"{prefix}_ape.weight"].astype(mx.float32)  # [ratio, coff * head_dim]
+        self.wkv = _make_linear(weights, f"{prefix}_kv", dim, self.coff * head_dim)
+        self.wgate = _make_linear(weights, f"{prefix}_gate", dim, self.coff * head_dim)
+        self.norm = nn.RMSNorm(head_dim, eps=eps)
+        self.norm.weight = weights[f"{prefix}_norm.weight"]
+
+    def _overlap_transform(self, t: mx.array, pad_val: float) -> mx.array:
+        # t: [B, n_grp, ratio, 2*d] -> [B, n_grp, 2*ratio, d]
+        b, n_grp, r, _ = t.shape
+        d = self.head_dim
+        right = t[:, :, :, d:]
+        if n_grp > 1:
+            left_pad = mx.full((b, 1, r, d), pad_val, dtype=t.dtype)
+            left = mx.concatenate([left_pad, t[:, :-1, :, :d]], axis=1)
+        else:
+            left = mx.full((b, n_grp, r, d), pad_val, dtype=t.dtype)
+        return mx.concatenate([left, right], axis=2)
+
+    def __call__(
+        self,
+        x: mx.array,
+        start_pos: int,
+        rope: YarnRoPE,
+        kv_state: Optional[mx.array],
+        score_state: Optional[mx.array],
+    ) -> tuple[Optional[mx.array], mx.array, mx.array]:
+        b, s, _ = x.shape
+        r, d, coff = self.ratio, self.head_dim, self.coff
+        kv = self.wkv(x).astype(mx.float32)
+        score = self.wgate(x).astype(mx.float32)
+
+        if kv_state is None:
+            kv_state = mx.zeros((b, coff * r, coff * d), dtype=mx.float32)
+            score_state = mx.full((b, coff * r, coff * d), -mx.inf, dtype=mx.float32)
+
+        if start_pos == 0:
+            rem = s % r
+            cutoff = s - rem
+            offset = r if self.overlap else 0
+
+            # Build updated state buffers cleanly
+            if self.overlap and cutoff >= r:
+                prev_kv = kv[:, cutoff - r : cutoff]
+                prev_sc = score[:, cutoff - r : cutoff] + self.ape
+            else:
+                prev_kv = kv_state[:, :r] if self.overlap else None
+                prev_sc = score_state[:, :r] if self.overlap else None
+
+            if rem > 0:
+                rem_kv = kv[:, cutoff:]
+                rem_sc = score[:, cutoff:] + self.ape[:rem]
+                pad_n = r - rem
+                if pad_n > 0:
+                    rem_kv = mx.concatenate([rem_kv, mx.zeros((b, pad_n, coff * d), dtype=mx.float32)], axis=1)
+                    rem_sc = mx.concatenate([rem_sc, mx.full((b, pad_n, coff * d), -mx.inf, dtype=mx.float32)], axis=1)
+            else:
+                rem_kv = mx.zeros((b, r, coff * d), dtype=mx.float32)
+                rem_sc = mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)
+
+            if self.overlap:
+                kv_state = mx.concatenate([prev_kv, rem_kv], axis=1)
+                score_state = mx.concatenate([prev_sc, rem_sc], axis=1)
+            else:
+                kv_state = rem_kv
+                score_state = rem_sc
+
+            if cutoff == 0:
+                return None, kv_state, score_state
+
+            n_grp = cutoff // r
+            kv_g = kv[:, :cutoff].reshape(b, n_grp, r, coff * d)
+            sc_g = score[:, :cutoff].reshape(b, n_grp, r, coff * d) + self.ape
+            if self.overlap:
+                kv_g = self._overlap_transform(kv_g, 0.0)
+                sc_g = self._overlap_transform(sc_g, -mx.inf)
+            out = mx.sum(kv_g * mx.softmax(sc_g, axis=2), axis=2)
+            out = self.norm(out.astype(x.dtype))
+            out = _apply_rope(out, rope, rope_dim=self.rope_dim, offset=0, scale=r)
+            return out, kv_state, score_state
+
+        # Incremental decode (s == 1)
+        pos_in_grp = start_pos % r
+        sc_t = score[:, 0] + self.ape[pos_in_grp]
+        slot = (r + pos_in_grp) if self.overlap else pos_in_grp
+        kv_state[:, slot, :] = kv[:, 0]
+        score_state[:, slot, :] = sc_t
+
+        if (start_pos + 1) % r != 0:
+            return None, kv_state, score_state
+
+        if self.overlap:
+            kv_win = mx.concatenate([kv_state[:, :r, :d], kv_state[:, r:, d:]], axis=1)
+            sc_win = mx.concatenate([score_state[:, :r, :d], score_state[:, r:, d:]], axis=1)
+            out = mx.sum(kv_win * mx.softmax(sc_win, axis=1), axis=1, keepdims=True)
+            kv_state = mx.concatenate([kv_state[:, r:], mx.zeros((b, r, coff * d), dtype=mx.float32)], axis=1)
+            score_state = mx.concatenate([score_state[:, r:], mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)], axis=1)
+        else:
+            out = mx.sum(kv_state * mx.softmax(score_state, axis=1), axis=1, keepdims=True)
+            kv_state = mx.zeros((b, r, coff * d), dtype=mx.float32)
+            score_state = mx.full((b, r, coff * d), -mx.inf, dtype=mx.float32)
+
+        out = self.norm(out.astype(x.dtype))
+        grp_pos = start_pos + 1 - r
+        out = _apply_rope(out, rope, rope_dim=self.rope_dim, offset=grp_pos, scale=1.0)
+        return out, kv_state, score_state
+
+
+class _DeepSeek4Indexer(nn.Module):
+    """DeepSeek-V4 sparse Indexer for ratio=4 compressed KV layers."""
+
+    def __init__(self, cfg: dict, layer_id: int, weights: dict[str, mx.array]):
+        super().__init__()
+        p = f"blk.{layer_id}"
+        self.num_heads = cfg["index_n_heads"]
+        self.head_dim = cfg["index_head_dim"]
+        self.rope_dim = cfg["qk_rope_head_dim"]
+        self.index_topk = cfg["index_topk"]
+        self.ratio = 4
+        self.scale = (self.head_dim**-0.5) * (self.num_heads**-0.5)
+
+        self.wq_b = _make_linear(weights, f"{p}.indexer.attn_q_b", cfg["q_lora_rank"], self.num_heads * self.head_dim)
+        self.weights_proj = _make_linear(weights, f"{p}.indexer.proj", cfg["hidden_size"], self.num_heads)
+        self.compressor = _DeepSeek4Compressor(
+            weights, f"{p}.indexer_compressor", cfg["hidden_size"], self.head_dim, 4, self.rope_dim, cfg["rms_norm_eps"]
+        )
+
+    def __call__(
+        self,
+        x: mx.array,
+        q_res: mx.array,
+        start_pos: int,
+        rope: YarnRoPE,
+        cache: _DeepSeek4LayerCache,
+    ) -> Optional[mx.array]:
+        b, s, _ = x.shape
+        new_k, cache.idx_kv_state, cache.idx_score_state = self.compressor(
+            x, start_pos, rope, cache.idx_kv_state, cache.idx_score_state
+        )
+        if new_k is not None:
+            cache.index_k = append(cache.index_k, new_k)
+        if cache.index_k is None or cache.index_k.shape[1] == 0:
+            return None
+
+        n_comp = cache.index_k.shape[1]
+        q = self.wq_b(q_res).reshape(b, s, self.num_heads, self.head_dim)
+        q = _apply_rope(q, rope, rope_dim=self.rope_dim, offset=start_pos)
+        w = self.weights_proj(x).astype(mx.float32) * self.scale  # [B, S, H]
+
+        # Hadamard is orthogonal (H @ H.T == I), so float32 q @ k.T is mathematically equivalent
+        scores = mx.matmul(q.astype(mx.float32), cache.index_k.astype(mx.float32)[:, None].swapaxes(-1, -2))
+        scores = mx.sum(mx.maximum(scores, 0.0) * w[..., None], axis=2)  # [B, S, n_comp]
+
+        lens = ((start_pos + 1 + mx.arange(s)) // self.ratio)[:, None]
+        visible = mx.arange(n_comp)[None, :] < lens
+        scores = mx.where(visible[None], scores, -mx.inf)
+
+        k = min(self.index_topk, n_comp)
+        chosen = mx.argpartition(-scores, k - 1, axis=-1)[..., :k].astype(mx.int32)
+        return mx.where(chosen < lens[None], chosen, -1)
+
+
 class _DeepSeek4Attention(nn.Module):
     def __init__(self, cfg: dict, layer_id: int, weights: dict[str, mx.array]):
         super().__init__()
@@ -172,6 +353,16 @@ class _DeepSeek4Attention(nn.Module):
 
         ratios = cfg.get("compress_ratios", [])
         self.ratio = int(ratios[layer_id]) if layer_id < len(ratios) else 0
+        self.compressor: Optional[_DeepSeek4Compressor] = None
+        self.indexer: Optional[_DeepSeek4Indexer] = None
+
+        if self.ratio and f"{p}.attn_compressor_ape.weight" in weights:
+            self.compressor = _DeepSeek4Compressor(
+                weights, f"{p}.attn_compressor", self.hidden_size, self.head_dim, self.ratio, self.rope_dim, eps
+            )
+            if self.ratio == 4 and f"{p}.indexer.proj.weight" in weights:
+                self.indexer = _DeepSeek4Indexer(cfg, layer_id, weights)
+
         if self.ratio:
             scaling = cfg.get("rope_scaling") or {}
             orig = scaling.get("original_max_position_embeddings", cfg["max_position_embeddings"])
@@ -189,7 +380,7 @@ class _DeepSeek4Attention(nn.Module):
         else:
             self.rope = YarnRoPE(dims=self.rope_dim, traditional=True, base=cfg.get("rope_theta", 10000.0))
 
-    def __call__(self, x: mx.array, *, start_pos: int, window_idx: mx.array, cache: LayerCache) -> mx.array:
+    def __call__(self, x: mx.array, *, start_pos: int, window_idx: mx.array, cache: _DeepSeek4LayerCache) -> mx.array:
         batch, length, _ = x.shape
         q_res = self.q_a_norm(self.q_a_proj(x))
         q = self.q_b_proj(q_res).reshape(batch, length, self.num_heads, self.head_dim)
@@ -200,6 +391,29 @@ class _DeepSeek4Attention(nn.Module):
         kv = _apply_rope(kv, self.rope, rope_dim=self.rope_dim, offset=start_pos)
         kvs = [cache.update_window(kv)]
         indices = [window_idx]
+
+        # Long-context compressed KV attention (layers 2..42)
+        if self.compressor is not None:
+            new_comp, cache.comp_kv_state, cache.comp_score_state = self.compressor(
+                x, start_pos, self.rope, cache.comp_kv_state, cache.comp_score_state
+            )
+            if new_comp is not None:
+                cache.compress_kv = append(cache.compress_kv, new_comp)
+
+            if self.indexer is not None:
+                comp_idx = self.indexer(x, q_res, start_pos, self.rope, cache)
+            elif cache.compress_kv is not None and cache.compress_kv.shape[1] > 0:
+                n_comp = cache.compress_kv.shape[1]
+                lens = ((start_pos + 1 + mx.arange(length)) // self.ratio)[:, None]
+                idx_mat = mx.broadcast_to(mx.arange(n_comp, dtype=mx.int32)[None, :], (length, n_comp))
+                comp_idx = mx.where(idx_mat < lens, idx_mat, -1)[None]
+                comp_idx = mx.broadcast_to(comp_idx, (batch, length, n_comp))
+            else:
+                comp_idx = None
+
+            if cache.compress_kv is not None and comp_idx is not None and comp_idx.shape[-1] > 0:
+                kvs.append(cache.compress_kv)
+                indices.append(comp_idx)
 
         out = _sparse_attention(q, kvs, indices, sinks=self.sinks, scale=self.head_dim**-0.5)
         out = _apply_rope(out, self.rope, rope_dim=self.rope_dim, offset=start_pos, inverse=True)
@@ -253,7 +467,6 @@ class _DeepSeek4MoE(nn.Module):
         self.tid2eid = weights.get(f"{p}.ffn_gate_tid2eid.weight")
         self.shared_experts = _DeepSeek4SharedMLP(cfg, layer_id, weights)
 
-        # Wrap our existing FastSlab4P1MoE / FastSlab2P1MoE slab & Metal kernels
         dummy_orig = type(
             "_DummyOrig",
             (),
@@ -268,7 +481,6 @@ class _DeepSeek4MoE(nn.Module):
         cls = FastSlab4P1MoE if mode == "4p1" else FastSlab2P1MoE
         self.slab = cls(dummy_orig, layer_id, self.num_experts, store, top_p=top_p, min_k=min_k)
 
-    # Delegate slab stats/eviction API so scripts/chat.py & NPlus1Engine work unchanged!
     @property
     def num_loaded(self) -> int:
         return self.slab.num_loaded
@@ -292,19 +504,6 @@ class _DeepSeek4MoE(nn.Module):
     def prefetch_async(self, eids: list[int]) -> None:
         self.slab.prefetch_async(eids)
 
-    def predict_eids(self, streams: mx.array, norm: nn.RMSNorm, base_pre: mx.array) -> list[int]:
-        """Fast 1-layer lookahead router prediction (top-1 only to avoid wasted SSD reads)."""
-        if self.tid2eid is not None:
-            return []
-        pre = mx.sigmoid(base_pre)[None, None, :]
-        h = norm(collapse(streams, pre)).reshape(1, -1)
-        logits = h.astype(mx.float32) @ self.gate_weight.T
-        scores = mx.sqrt(nn.softplus(logits)) if self.scoring_func == "sqrtsoftplus" else mx.sigmoid(logits)
-        biased = scores + self.exp_bias if self.exp_bias is not None else scores
-        top1 = mx.argmax(biased, axis=-1)[0]
-        mx.eval(top1)
-        return [int(top1.item())]
-
     def reset_stats(self) -> None:
         self.slab.reset_stats()
 
@@ -325,7 +524,7 @@ class _DeepSeek4MoE(nn.Module):
         self.slab.flush_pending_threshold = val
 
     def flush_pending_to_slab(self, max_slab_experts: int | None = None) -> None:
-        self.slab.flush_pending_to_slab(max_slab_experts=max_slab_experts)
+        self.slab.flush_pending_to_slab(max_slab_experts=max_slab_experts or 0)
 
     def _route(self, flat_x: mx.array, flat_tids: Optional[mx.array]) -> tuple[mx.array, mx.array]:
         logits = flat_x.astype(mx.float32) @ self.gate_weight.T
@@ -346,7 +545,6 @@ class _DeepSeek4MoE(nn.Module):
         if self.norm_topk_prob and self.top_k > 1:
             w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20)
 
-        # Dynamic top_p expert pruning during single-token decode (cuts tail SSD misses)
         if flat_x.shape[0] == 1 and self.top_p < 1.0 and self.min_k < self.top_k and self.tid2eid is None:
             mx.eval(chosen, w)
             eids = chosen[0].tolist()
@@ -371,7 +569,6 @@ class _DeepSeek4MoE(nn.Module):
         flat_x = x.reshape(-1, shape[-1])
         flat_tids = input_ids.reshape(-1) if input_ids is not None else None
         inds, scores = self._route(flat_x, flat_tids)
-
         routed = self.slab.forward_routed(flat_x, inds, scores)
         out = routed + self.shared_experts(flat_x)
         return out.reshape(shape).astype(x.dtype)
@@ -401,15 +598,13 @@ class _DeepSeek4DecoderLayer(nn.Module):
         input_ids: mx.array,
         start_pos: int,
         window_idx: mx.array,
-        cache: LayerCache,
-        next_layer: Optional["_DeepSeek4DecoderLayer"] = None,
+        cache: _DeepSeek4LayerCache,
     ) -> mx.array:
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
         h = self.input_layernorm(collapse(streams, attn_pre))
         h = self.self_attn(h, start_pos=start_pos, window_idx=window_idx, cache=cache)
         streams = _expand(h, streams, attn_post, attn_comb)
 
-        # Overlap next layer's SSD expert prefetch happens inside slab.forward_routed (zero GPU sync!)
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(streams)
         h = self.mlp(self.post_attention_layernorm(collapse(streams, ffn_pre)), input_ids=input_ids)
         streams = _expand(h, streams, ffn_post, ffn_comb)
@@ -435,10 +630,10 @@ class DeepSeek4Model(nn.Module):
         self.norm.weight = weights["output_norm.weight"]
         self.lm_head = _make_linear(weights, "output", cfg["hidden_size"], cfg["vocab_size"])
 
-    def make_cache(self) -> list[LayerCache]:
-        return [LayerCache(self.sliding_window) for _ in self.layers]
+    def make_cache(self) -> list[_DeepSeek4LayerCache]:
+        return [_DeepSeek4LayerCache(self.sliding_window) for _ in self.layers]
 
-    def __call__(self, inputs: mx.array, cache: Optional[list[LayerCache]] = None) -> mx.array:
+    def __call__(self, inputs: mx.array, cache: Optional[list[_DeepSeek4LayerCache]] = None) -> mx.array:
         h = self.embed_tokens(inputs).astype(mx.bfloat16)
         batch, length, _ = h.shape
         cache = cache or self.make_cache()
@@ -449,7 +644,7 @@ class DeepSeek4Model(nn.Module):
 
         streams = mx.broadcast_to(h[:, :, None, :], (batch, length, self.hc_mult, h.shape[-1]))
 
-        # Exact 100%-accurate async SSD prefetch for Hash-MoE layers (0, 1, 2) before Layer 0 starts!
+        # Exact 100%-accurate async SSD prefetch for Hash-MoE layers (0, 1, 2) before Layer 0 starts
         if length == 1:
             tid = int(inputs[0, 0].item())
             for layer in self.layers[:4]:
@@ -457,15 +652,13 @@ class DeepSeek4Model(nn.Module):
                     eids = [int(i) for i in layer.mlp.tid2eid[tid].tolist()]
                     layer.mlp.prefetch_async(eids)
 
-        n_layers = len(self.layers)
-        for idx, (layer, layer_cache) in enumerate(zip(self.layers, cache, strict=True)):
+        for layer, layer_cache in zip(self.layers, cache, strict=True):
             streams = layer(
                 streams,
                 input_ids=inputs,
                 start_pos=start_pos,
                 window_idx=window_idx,
                 cache=layer_cache,
-                next_layer=self.layers[idx + 1] if (length == 1 and idx + 1 < n_layers) else None,
             )
 
         out = self.output_hc(streams)
