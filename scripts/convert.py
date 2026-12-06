@@ -52,6 +52,11 @@ from nplus1_moe.q2p1 import (
     Q2P1PacketLayout,
     quantize_2p1bit_sorted,
 )
+from nplus1_moe.q3p1 import (
+    MAGIC_3P1,
+    Q3P1PacketLayout,
+    quantize_3p1_dynamic_lsb,
+)
 from nplus1_moe.q4p1 import (
     MAGIC_4P1,
     Q4P1PacketLayout,
@@ -105,12 +110,21 @@ def _dequant(tensors: dict[str, mx.array], prefix: str, bits: int, group_size: i
     return w
 
 
-def _build_layout_and_header(bits: str, k_active: int, total_slots: int, d_model: int, d_ff: int, out_dir: Path):
+def _build_layout_and_header(bits: str, k_active: int, total_slots: int, d_model: int, d_ff: int, out_dir: Path, lsb_rank: int = 16):
     if bits == "4p1":
         layout = Q4P1PacketLayout.build(d_model, d_ff)
         pack_path = out_dir / "experts_4p1bit_k16.bin"
         header = bytearray(HEADER_SIZE)
         header[:28] = struct.pack("<8sIIIII", MAGIC_4P1, 1, total_slots, d_model, d_ff, layout.aligned_bytes)
+    elif bits == "3p1":
+        layout = Q3P1PacketLayout.build(d_model, d_ff, k_active=k_active, rank=lsb_rank)
+        pack_path = out_dir / f"experts_3p1bit_k{k_active}_r{lsb_rank}.bin"
+        lut = (LEVELS_16_32 if k_active == 16 else LEVELS_8_32).astype(np.float16)
+        header = bytearray(HEADER_SIZE)
+        header[:36] = struct.pack(
+            "<8sIIIIIII", MAGIC_3P1, 1, total_slots, d_model, d_ff, k_active, lsb_rank, layout.aligned_bytes
+        )
+        header[64 : 64 + 8] = lut.tobytes()
     else:
         layout = Q2P1PacketLayout.build(d_model, d_ff, k_active=k_active)
         pack_path = out_dir / f"experts_2p1bit_k{k_active}.bin"
@@ -123,21 +137,35 @@ def _build_layout_and_header(bits: str, k_active: int, total_slots: int, d_model
     return layout, pack_path, header
 
 
-def _encode_packet(bits: str, k_active: int, layout, wg_np: np.ndarray, wu_np: np.ndarray, wd_np: np.ndarray) -> bytes:
+def _encode_packet(bits: str, k_active: int, layout, wg_np: np.ndarray, wu_np: np.ndarray, wd_np: np.ndarray, lsb_rank: int = 16) -> bytes:
     if bits == "4p1":
         gm, gv, gsc = quantize_4p1bit_sorted(wg_np, 16)
         um, uv, usc = quantize_4p1bit_sorted(wu_np, 16)
         dm, dv, dsc = quantize_4p1bit_sorted(wd_np, 16)
+        tmap = {
+            "gate_mask": gm, "gate_val": gv, "gate_scale": gsc,
+            "up_mask": um,   "up_val": uv,   "up_scale": usc,
+            "down_mask": dm, "down_val": dv, "down_scale": dsc,
+        }
+    elif bits == "3p1":
+        gm, gv, gsc, gu, gv_r, _ = quantize_3p1_dynamic_lsb(wg_np, k_active=k_active, rank=lsb_rank)
+        um, uv, usc, uu, uv_r, _ = quantize_3p1_dynamic_lsb(wu_np, k_active=k_active, rank=lsb_rank)
+        dm, dv, dsc, du, dv_r, _ = quantize_3p1_dynamic_lsb(wd_np, k_active=k_active, rank=lsb_rank)
+        tmap = {
+            "gate_mask": gm, "gate_val": gv, "gate_scale": gsc, "gate_u": gu, "gate_v": gv_r,
+            "up_mask": um,   "up_val": uv,   "up_scale": usc,   "up_u": uu,   "up_v": uv_r,
+            "down_mask": dm, "down_val": dv, "down_scale": dsc, "down_u": du, "down_v": dv_r,
+        }
     else:
         gm, gv, gsc, _ = quantize_2p1bit_sorted(wg_np, k_active)
         um, uv, usc, _ = quantize_2p1bit_sorted(wu_np, k_active)
         dm, dv, dsc, _ = quantize_2p1bit_sorted(wd_np, k_active)
+        tmap = {
+            "gate_mask": gm, "gate_val": gv, "gate_scale": gsc,
+            "up_mask": um,   "up_val": uv,   "up_scale": usc,
+            "down_mask": dm, "down_val": dv, "down_scale": dsc,
+        }
     buf = bytearray(layout.aligned_bytes)
-    tmap = {
-        "gate_mask": gm, "gate_val": gv, "gate_scale": gsc,
-        "up_mask": um,   "up_val": uv,   "up_scale": usc,
-        "down_mask": dm, "down_val": dv, "down_scale": dsc,
-    }
     for name, s, e, _sh, dt in layout.slices:
         buf[s:e] = np.ascontiguousarray(tmap[name], dtype=dt).tobytes()
     return bytes(buf)
@@ -179,7 +207,7 @@ def convert_from_gguf(args, out_dir: Path) -> None:
         total_slots = num_layers * num_experts
 
         layout, pack_path, header = _build_layout_and_header(
-            args.bits, args.k_active, total_slots, d_model, d_ff, out_dir
+            args.bits, args.k_active, total_slots, d_model, d_ff, out_dir, lsb_rank=args.lsb_rank
         )
 
         expected_size = HEADER_SIZE + total_slots * layout.aligned_bytes
@@ -206,7 +234,7 @@ def convert_from_gguf(args, out_dir: Path) -> None:
                     wg = reader.read_tensor(f"blk.{layer_idx}.ffn_gate.{eid}.weight")
                     wu = reader.read_tensor(f"blk.{layer_idx}.ffn_up.{eid}.weight")
                     wd = reader.read_tensor(f"blk.{layer_idx}.ffn_down.{eid}.weight")
-                pkt = _encode_packet(args.bits, args.k_active, layout, wg, wu, wd)
+                pkt = _encode_packet(args.bits, args.k_active, layout, wg, wu, wd, lsb_rank=args.lsb_rank)
                 return eid, pkt
 
             pool = ThreadPoolExecutor(max_workers=args.workers)
@@ -270,7 +298,7 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
     """Stream HuggingFace MLX Safetensors MoE shards -> 2+1-bit or 4+1-bit SSD packfile."""
     assert _fetch_file(args.repo, "config.json", out_dir / "config.json"), "Failed to fetch config.json"
     assert _fetch_file(args.repo, "model.safetensors.index.json", out_dir / "model.safetensors.index.json"), "Failed to fetch index"
-    for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+    for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "preprocessor_config.json", "video_preprocessor_config.json"):
         _fetch_file(args.repo, fname, out_dir / fname)
 
     cfg = json.loads((out_dir / "config.json").read_text())
@@ -292,7 +320,7 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
     total_slots = num_layers * num_experts
 
     layout, pack_path, header = _build_layout_and_header(
-        args.bits, args.k_active, total_slots, d_model, d_ff, out_dir
+        args.bits, args.k_active, total_slots, d_model, d_ff, out_dir, lsb_rank=args.lsb_rank
     )
 
     print(
@@ -318,7 +346,7 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
 
     def _encode_one(item):
         eid, wg_np, wu_np, wd_np = item
-        return eid, _encode_packet(args.bits, args.k_active, layout, wg_np, wu_np, wd_np)
+        return eid, _encode_packet(args.bits, args.k_active, layout, wg_np, wu_np, wd_np, lsb_rank=args.lsb_rank)
 
     pool = ThreadPoolExecutor(max_workers=args.workers)
     for l in range(num_layers):
@@ -392,7 +420,8 @@ def main():
     parser.add_argument("--gguf", default=None, help="Local .gguf file, directory of shards, or glob pattern")
     parser.add_argument("--gguf-pattern", default=None, help="Substring to select GGUF file(s) from a HF GGUF repo (e.g. Q4_K_M)")
     parser.add_argument("--out-dir", default="./models/qwen3-next-80b")
-    parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1"], help="2p1 (2.0 bpw) or 4p1 (3.0 bpw)")
+    parser.add_argument("--bits", default="2p1", choices=["2p1", "3p1", "4p1"], help="2p1 (2.0 bpw), 3p1 (dynamic-LSB ~2.2 bpw), or 4p1 (3.0 bpw)")
+    parser.add_argument("--lsb-rank", type=int, default=16, help="Context-driven dynamic LSB rank for --bits 3p1")
     parser.add_argument("--k-active", type=int, default=16, choices=[8, 16], help="Active True weights per 32 (16 = 50% skip)")
     parser.add_argument("--max-layers", type=int, default=0, help="0 = all layers")
     parser.add_argument("--delete-shards", action="store_true", help="Delete downloaded HF shards right after encoding")
