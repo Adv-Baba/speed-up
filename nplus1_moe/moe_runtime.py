@@ -43,6 +43,7 @@ class _BaseFastSlabMoE(nn.Module):
         self._slabs: list[mx.array] | None = None
         self._pending: dict[int, tuple[mx.array, ...]] = {}
         self._count = 0
+        self.max_slab_experts = 0
 
         self.decode_hits = 0
         self.decode_misses = 0
@@ -74,6 +75,8 @@ class _BaseFastSlabMoE(nn.Module):
             self._count += len(eids)
         self._pending.clear()
 
+        if max_slab_experts <= 0:
+            max_slab_experts = self.max_slab_experts
         if max_slab_experts > 0 and self._count > max_slab_experts:
             drop = self._count - max_slab_experts
             self._slabs = [t[drop:] for t in self._slabs]
@@ -188,24 +191,45 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
             return y_total.reshape(1, D).astype(orig_dtype)
 
-        # Prefill path
+        # Prefill path: stream each unique expert without exceeding max_slab_experts!
         idx_np = np.asarray(inds).reshape(T, K)
         unique_eids = sorted({int(e) for e in idx_np.ravel()})
-        self._ensure_loaded(unique_eids, into_slab=True)
-
-        gm, gv, gs, um, uv, us, dm, dv, ds = self._slabs  # type: ignore[misc]
         x_f16 = x_flat.astype(mx.float16)
         out_np = np.zeros((T, K, D), dtype=np.float16)
+
         for eid in unique_eids:
             tok_pos, k_pos = np.where(idx_np == eid)
             n_sel = len(tok_pos)
-            s = self.eid_to_slot[eid]
             x_sel = x_f16[mx.array(tok_pos.astype(np.int32))]
-            g = self._bmv_call(x_sel, mx.broadcast_to(gm[s : s + 1], (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv[s : s + 1], (n_sel,) + gv.shape[1:]), mx.broadcast_to(gs[s : s + 1], (n_sel,) + gs.shape[1:]))
-            u = self._bmv_call(x_sel, mx.broadcast_to(um[s : s + 1], (n_sel,) + um.shape[1:]), mx.broadcast_to(uv[s : s + 1], (n_sel,) + uv.shape[1:]), mx.broadcast_to(us[s : s + 1], (n_sel,) + us.shape[1:]))
-            y = self._bmv_call(nn.silu(g) * u, mx.broadcast_to(dm[s : s + 1], (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv[s : s + 1], (n_sel,) + dv.shape[1:]), mx.broadcast_to(ds[s : s + 1], (n_sel,) + ds.shape[1:]))
+
+            if eid in self.eid_to_slot and self._slabs is not None:
+                s = self.eid_to_slot[eid]
+                gm, gv, gs, um, uv, us, dm, dv, ds = (t[s : s + 1] for t in self._slabs)
+            elif eid in self._pending:
+                gm, gv, gs, um, uv, us, dm, dv, ds = (t[None] for t in self._pending[eid])
+            else:
+                slot = self.layer_idx * self.num_experts + eid
+                t0 = time.perf_counter()
+                res = self.store._read_slot(slot)
+                self.store.stats.ssd_read_time_s += time.perf_counter() - t0
+                self.store.stats.ssd_reads += 1
+                self.store.stats.ssd_bytes_read += self.store.layout.aligned_bytes
+                tup = tuple(mx.array(a.astype(np.uint32) if a.dtype == np.uint16 else a) for a in res)
+                gm, gv, gs, um, uv, us, dm, dv, ds = (t[None] for t in tup)
+                # Keep in cache only while under the RAM cap
+                if self.max_slab_experts == 0 or self.num_loaded < self.max_slab_experts:
+                    mx.eval(*tup)
+                    self._pending[eid] = tup
+
+            g = self._bmv_call(x_sel, mx.broadcast_to(gm, (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv, (n_sel,) + gv.shape[1:]), mx.broadcast_to(gs, (n_sel,) + gs.shape[1:]))
+            u = self._bmv_call(x_sel, mx.broadcast_to(um, (n_sel,) + um.shape[1:]), mx.broadcast_to(uv, (n_sel,) + uv.shape[1:]), mx.broadcast_to(us, (n_sel,) + us.shape[1:]))
+            y = self._bmv_call(nn.silu(g) * u, mx.broadcast_to(dm, (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv, (n_sel,) + dv.shape[1:]), mx.broadcast_to(ds, (n_sel,) + ds.shape[1:]))
             mx.eval(y)
             out_np[tok_pos, k_pos, :] = np.asarray(y)
+
+        if self._pending:
+            self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
+        mx.clear_cache()
 
         return (mx.array(out_np) * weights[..., None]).sum(axis=-2).astype(orig_dtype)
 

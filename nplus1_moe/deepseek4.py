@@ -286,6 +286,14 @@ class _DeepSeek4MoE(nn.Module):
     def reset_stats(self) -> None:
         self.slab.reset_stats()
 
+    @property
+    def max_slab_experts(self) -> int:
+        return self.slab.max_slab_experts
+
+    @max_slab_experts.setter
+    def max_slab_experts(self, val: int) -> None:
+        self.slab.max_slab_experts = val
+
     def flush_pending_to_slab(self, max_slab_experts: int | None = None) -> None:
         self.slab.flush_pending_to_slab(max_slab_experts=max_slab_experts)
 

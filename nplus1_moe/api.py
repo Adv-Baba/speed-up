@@ -112,6 +112,8 @@ class NPlus1Engine:
             16,
             int((self.max_um_gb * (1024**3)) // max(len(self.moes) * self.store.layout.raw_bytes, 1)),
         )
+        for m in self.moes:
+            m.max_slab_experts = self._max_per_layer
 
     def __enter__(self) -> "NPlus1Engine":
         return self

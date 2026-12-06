@@ -132,6 +132,8 @@ def main():
         args.model_dir, mode=args.bits, top_p=args.top_p, min_k=args.min_k
     )
     max_per_layer = max(16, int((args.max_um_gb * (1024**3)) // (len(moes) * store.layout.raw_bytes)))
+    for m in moes:
+        m.max_slab_experts = max_per_layer
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s! "
         f"(RAM cap: {max_per_layer} experts/layer ~{args.max_um_gb:.1f} GB). Type /clear, /stats, or /quit.\n"
