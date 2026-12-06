@@ -124,7 +124,7 @@ def main():
     args = parser.parse_args()
 
     # Keep MLX dead Metal buffer cache small so macOS Activity Monitor stays green!
-    mx.set_cache_limit(512 * 1024 * 1024)
+    mx.set_cache_limit(256 * 1024 * 1024)
 
     print(f"Loading nplus1-moe ({args.bits}, max_um_gb={args.max_um_gb:.1f} GB) from {args.model_dir}...")
     t0 = time.perf_counter()
@@ -192,10 +192,10 @@ def main():
                     print(resp.text, end="", flush=True)
                     reply_chunks.append(resp.text)
                     gen += 1
-                    if gen % 64 == 0:
+                    if gen % 16 == 0:
                         flushed = False
                         for m in moes:
-                            if len(m._pending) >= 24:
+                            if len(m._pending) >= 4:
                                 m.flush_pending_to_slab(max_slab_experts=max_per_layer)
                                 flushed = True
                         if flushed:

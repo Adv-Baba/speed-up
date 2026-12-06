@@ -106,7 +106,14 @@ class _BaseFastSlabMoE(nn.Module):
             self._pending[eid] = tup
 
         if into_slab:
-            self.flush_pending_to_slab()
+            self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
+
+    def _maybe_flush_after_step(self):
+        if self.max_slab_experts > 0:
+            max_pend = max(4, min(16, int((32 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1))))
+            if len(self._pending) >= max_pend:
+                self.flush_pending_to_slab(max_slab_experts=self.max_slab_experts)
+                mx.clear_cache()
 
     def _select_decode_experts(self, logits_1d: mx.array) -> tuple[list[int], list[float]]:
         idx = mx.argpartition(-logits_1d, self.top_k - 1)[: self.top_k]
@@ -189,7 +196,10 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                     pend_t,
                 ).astype(mx.float32)
 
-            return y_total.reshape(1, D).astype(orig_dtype)
+            out = y_total.reshape(1, D).astype(orig_dtype)
+            mx.eval(out)
+            self._maybe_flush_after_step()
+            return out
 
         # Prefill path: stream each unique expert without exceeding max_slab_experts!
         idx_np = np.asarray(inds).reshape(T, K)
@@ -265,7 +275,10 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                     x_1d, mx.arange(Kp, dtype=mx.int32), mx.array([w_map[e] for e in pend_eids], dtype=mx.float32), pend_t
                 ).astype(mx.float32)
 
-            return self._add_shared(y_total.reshape(1, 1, D).astype(orig_dtype), x)
+            out = self._add_shared(y_total.reshape(1, 1, D).astype(orig_dtype), x)
+            mx.eval(out)
+            self._maybe_flush_after_step()
+            return out
 
         # Prefill path
         idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]

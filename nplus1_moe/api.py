@@ -169,7 +169,7 @@ class NPlus1Engine:
     def _flush_slabs(self, only_heavy: bool = False) -> None:
         flushed = False
         for m in self.moes:
-            if not only_heavy or len(m._pending) >= 24:
+            if not only_heavy or len(m._pending) >= 4:
                 m.flush_pending_to_slab(max_slab_experts=self._max_per_layer)
                 flushed = True
         if flushed:
