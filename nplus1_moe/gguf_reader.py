@@ -233,6 +233,30 @@ def dequantize_ggml(raw: np.ndarray, ggml_type: int, shape: tuple[int, ...]) -> 
         out = np.concatenate([lo, hi], axis=1) * scale
         return out.reshape(shape)
 
+    if ggml_type == 10:  # Q2_K (256 weights = 16B scales + 64B qs + 2B d + 2B dmin = 84B)
+        nb = n_elems // 256
+        b = raw.reshape(nb, 84)
+        sc = b[:, 0:16]
+        qs = b[:, 16:80]
+        d = b[:, 80:82].copy().view(np.float16).astype(np.float32)
+        dmin = b[:, 82:84].copy().view(np.float16).astype(np.float32)
+
+        scales = (sc & 0x0F).astype(np.float32) * d
+        mins = (sc >> 4).astype(np.float32) * dmin
+        out = np.empty((nb, 256), dtype=np.float32)
+        is_idx = 0
+        pos = 0
+        for n in range(2):
+            q = qs[:, n * 32 : (n + 1) * 32]
+            for shift in (0, 2, 4, 6):
+                out[:, pos : pos + 16] = ((q[:, :16] >> shift) & 3).astype(np.float32) * scales[:, is_idx : is_idx + 1] - mins[:, is_idx : is_idx + 1]
+                is_idx += 1
+                pos += 16
+                out[:, pos : pos + 16] = ((q[:, 16:32] >> shift) & 3).astype(np.float32) * scales[:, is_idx : is_idx + 1] - mins[:, is_idx : is_idx + 1]
+                is_idx += 1
+                pos += 16
+        return out.reshape(shape)
+
     if ggml_type == 12:  # Q4_K (256 weights = 2B d + 2B dmin + 12B scales + 128B qs)
         nb = n_elems // 256
         b = raw.reshape(nb, 144)
