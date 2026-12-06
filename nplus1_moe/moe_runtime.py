@@ -310,34 +310,18 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
                 ).astype(mx.float32)
 
             out = self._add_shared(y_total.reshape(1, 1, D).astype(orig_dtype), x)
-            mx.eval(out)
-            self._maybe_flush_after_step()
+            if self.max_slab_experts > 0 and len(self._pending) >= max(8, min(24, int((96 * 1024 * 1024) // max(self.store.layout.raw_bytes, 1)))):
+                mx.eval(out)
+                self._maybe_flush_after_step()
             return out
 
-        # Prefill path
+        # Prefill path: delegate to OOM-safe streaming forward_routed()
         idx = mx.argpartition(-logits, self.top_k - 1, axis=-1)[..., : self.top_k]
         w = mx.softmax(mx.take_along_axis(logits, idx, axis=-1), axis=-1)
-        mx.eval(idx, w)
-        idx_np = np.asarray(idx).reshape(-1, self.top_k)
-        T = idx_np.shape[0]
-        unique_eids = sorted({int(e) for e in idx_np.ravel()})
-        self._ensure_loaded(unique_eids, into_slab=True)
-
-        gm, gv, gs, um, uv, us, dm, dv, ds = self._slabs  # type: ignore[misc]
-        x_flat = x.reshape(T, D).astype(mx.float16)
-        out_np = np.zeros((T, self.top_k, D), dtype=np.float16)
-        for eid in unique_eids:
-            tok_pos, k_pos = np.where(idx_np == eid)
-            n_sel = len(tok_pos)
-            s = self.eid_to_slot[eid]
-            x_sel = x_flat[mx.array(tok_pos.astype(np.int32))]
-            g = self._bmv_call(x_sel, mx.broadcast_to(gm[s : s + 1], (n_sel,) + gm.shape[1:]), mx.broadcast_to(gv[s : s + 1], (n_sel,) + gv.shape[1:]), mx.broadcast_to(gs[s : s + 1], (n_sel,) + gs.shape[1:]))
-            u = self._bmv_call(x_sel, mx.broadcast_to(um[s : s + 1], (n_sel,) + um.shape[1:]), mx.broadcast_to(uv[s : s + 1], (n_sel,) + uv.shape[1:]), mx.broadcast_to(us[s : s + 1], (n_sel,) + us.shape[1:]))
-            y = self._bmv_call(nn.silu(g) * u, mx.broadcast_to(dm[s : s + 1], (n_sel,) + dm.shape[1:]), mx.broadcast_to(dv[s : s + 1], (n_sel,) + dv.shape[1:]), mx.broadcast_to(ds[s : s + 1], (n_sel,) + ds.shape[1:]))
-            mx.eval(y)
-            out_np[tok_pos, k_pos, :] = np.asarray(y)
-
-        y_routed = (mx.array(out_np).reshape(B, L, self.top_k, D) * w[..., None]).sum(axis=-2).astype(orig_dtype)
+        T = B * L
+        y_routed = self.forward_routed(
+            x.reshape(T, D), idx.reshape(T, self.top_k), w.reshape(T, self.top_k)
+        ).reshape(B, L, D)
         return self._add_shared(y_routed, x)
 
 
