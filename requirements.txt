@@ -1,0 +1,6 @@
+mlx>=0.32.2
+mlx-lm>=0.32.2
+numpy>=2.0.0
+huggingface-hub>=0.25.0
+safetensors>=0.4.5
+prompt_toolkit>=3.0.48
