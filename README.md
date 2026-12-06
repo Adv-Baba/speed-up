@@ -2,6 +2,8 @@
 
 [![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/mrRak)
 
+![speed-up Visual Benchmark & Vision-Language Proof](docs/benchmark_showcase.png)
+
 **Run 30B–300B+ Mixture-of-Experts (MoE) Text & Vision-Language LLMs on Apple Silicon Macs without loading the full model into RAM.**
 
 This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`~2.2 bpw`)**, and **`4+1`-bit (`3.0 bpw`)** **True/False Sorted Sparse Quantization** design patterns combined with:
