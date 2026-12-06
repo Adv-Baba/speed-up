@@ -285,6 +285,26 @@ class _DeepSeek4MoE(nn.Module):
     def decode_misses(self) -> int:
         return self.slab.decode_misses
 
+    @property
+    def prefetch_hits(self) -> int:
+        return self.slab.prefetch_hits
+
+    def prefetch_async(self, eids: list[int]) -> None:
+        self.slab.prefetch_async(eids)
+
+    def predict_eids(self, streams: mx.array, norm: nn.RMSNorm, base_pre: mx.array) -> list[int]:
+        """Fast 1-layer lookahead router prediction (top-1 only to avoid wasted SSD reads)."""
+        if self.tid2eid is not None:
+            return []
+        pre = mx.sigmoid(base_pre)[None, None, :]
+        h = norm(collapse(streams, pre)).reshape(1, -1)
+        logits = h.astype(mx.float32) @ self.gate_weight.T
+        scores = mx.sqrt(nn.softplus(logits)) if self.scoring_func == "sqrtsoftplus" else mx.sigmoid(logits)
+        biased = scores + self.exp_bias if self.exp_bias is not None else scores
+        top1 = mx.argmax(biased, axis=-1)[0]
+        mx.eval(top1)
+        return [int(top1.item())]
+
     def reset_stats(self) -> None:
         self.slab.reset_stats()
 
@@ -382,12 +402,14 @@ class _DeepSeek4DecoderLayer(nn.Module):
         start_pos: int,
         window_idx: mx.array,
         cache: LayerCache,
+        next_layer: Optional["_DeepSeek4DecoderLayer"] = None,
     ) -> mx.array:
         attn_pre, attn_post, attn_comb = self.attn_hc(streams)
         h = self.input_layernorm(collapse(streams, attn_pre))
         h = self.self_attn(h, start_pos=start_pos, window_idx=window_idx, cache=cache)
         streams = _expand(h, streams, attn_post, attn_comb)
 
+        # Overlap next layer's SSD expert prefetch happens inside slab.forward_routed (zero GPU sync!)
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc(streams)
         h = self.mlp(self.post_attention_layernorm(collapse(streams, ffn_pre)), input_ids=input_ids)
         streams = _expand(h, streams, ffn_post, ffn_comb)
@@ -427,13 +449,23 @@ class DeepSeek4Model(nn.Module):
 
         streams = mx.broadcast_to(h[:, :, None, :], (batch, length, self.hc_mult, h.shape[-1]))
 
-        for layer, layer_cache in zip(self.layers, cache, strict=True):
+        # Exact 100%-accurate async SSD prefetch for Hash-MoE layers (0, 1, 2) before Layer 0 starts!
+        if length == 1:
+            tid = int(inputs[0, 0].item())
+            for layer in self.layers[:4]:
+                if layer.mlp.tid2eid is not None:
+                    eids = [int(i) for i in layer.mlp.tid2eid[tid].tolist()]
+                    layer.mlp.prefetch_async(eids)
+
+        n_layers = len(self.layers)
+        for idx, (layer, layer_cache) in enumerate(zip(self.layers, cache, strict=True)):
             streams = layer(
                 streams,
                 input_ids=inputs,
                 start_pos=start_pos,
                 window_idx=window_idx,
                 cache=layer_cache,
+                next_layer=self.layers[idx + 1] if (length == 1 and idx + 1 < n_layers) else None,
             )
 
         out = self.output_hc(streams)

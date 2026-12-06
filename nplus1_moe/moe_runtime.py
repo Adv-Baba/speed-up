@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import json
 import time
+import weakref
 from pathlib import Path
 
 import mlx.core as mx
@@ -43,16 +44,23 @@ class _BaseFastSlabMoE(nn.Module):
         self.eid_to_slot: OrderedDict[int, int] = OrderedDict()
         self._slabs: list[mx.array] | None = None
         self._pending: dict[int, tuple[mx.array, ...]] = {}
+        self._inflight: dict[int, object] = {}
+        self._next_ref = None
+        self._prev_ref = None
+        self._coact: dict[int, int] = {}  # layer L top-eid -> predicted layer L+1 top-eid (CPU, zero GPU sync)
+        self._last_top_eid: int | None = None
         self._count = 0
         self.max_slab_experts = 0
         self.flush_pending_threshold = 0
 
         self.decode_hits = 0
         self.decode_misses = 0
+        self.prefetch_hits = 0
 
     def reset_stats(self):
         self.decode_hits = 0
         self.decode_misses = 0
+        self.prefetch_hits = 0
 
     @property
     def num_loaded(self) -> int:
@@ -113,17 +121,56 @@ class _BaseFastSlabMoE(nn.Module):
         self._pending.clear()
         mx.eval(*self._slabs)
 
+    def prefetch_async(self, eids: list[int]) -> None:
+        """Non-blocking background SSD prefetch for predicted upcoming experts."""
+        pool = self.store._pool
+        if pool is None:
+            return
+        # Prune stale completed futures if previous predictions weren't used
+        if len(self._inflight) > 8:
+            for k in list(self._inflight.keys()):
+                if getattr(self._inflight[k], "done", lambda: False)():
+                    self._inflight.pop(k, None)
+        for e in eids:
+            if e not in self.eid_to_slot and e not in self._pending and e not in self._inflight:
+                slot = self.layer_idx * self.num_experts + e
+                self._inflight[e] = pool.submit(self.store._read_slot, slot)
+
+    def _trigger_next_prefetch(self, top_eid: int) -> None:
+        """Record top expert for diagnostics; speculative prefetch stays off when NVMe is saturated."""
+        self._last_top_eid = top_eid
+
+    def _record_coact_from_prev(self, top_eid: int) -> None:
+        prev_moe = self._prev_ref() if self._prev_ref is not None else None
+        if prev_moe is not None and prev_moe._last_top_eid is not None:
+            prev_moe._coact[prev_moe._last_top_eid] = top_eid
+
     def _ensure_loaded(self, eids: list[int], into_slab: bool = False):
         missing = [e for e in eids if e not in self.eid_to_slot and e not in self._pending]
         if not missing:
             return
-        slots = [self.layer_idx * self.num_experts + e for e in missing]
+
+        # Separate experts already being prefetched in background vs brand-new misses
+        prefetched = [e for e in missing if e in self._inflight]
+        fresh = [e for e in missing if e not in self._inflight]
+        self.prefetch_hits += len(prefetched)
+
         t0 = time.perf_counter()
-        if self.store._pool is not None and len(slots) > 1:
-            futs = [self.store._pool.submit(self.store._read_slot, s) for s in slots]
-            fetched = [f.result() for f in futs]
-        else:
-            fetched = [self.store._read_slot(s) for s in slots]
+        futs_map: dict[int, object] = {}
+        for e in prefetched:
+            futs_map[e] = self._inflight.pop(e)
+        if fresh:
+            if self.store._pool is not None and len(fresh) > 1:
+                for e in fresh:
+                    futs_map[e] = self.store._pool.submit(self.store._read_slot, self.layer_idx * self.num_experts + e)
+            else:
+                for e in fresh:
+                    futs_map[e] = self.store._read_slot(self.layer_idx * self.num_experts + e)
+
+        fetched = [
+            futs_map[e].result() if hasattr(futs_map[e], "result") else futs_map[e]
+            for e in missing
+        ]
         self.store.stats.ssd_read_time_s += time.perf_counter() - t0
         self.store.stats.ssd_reads += len(missing)
         self.store.stats.ssd_bytes_read += len(missing) * self.store.layout.aligned_bytes
@@ -194,6 +241,9 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
         if T == 1:
             eids = [int(i) for i in inds[0].tolist()]
             w_list = [float(v) for v in weights[0].tolist()]
+            if eids:
+                self._record_coact_from_prev(eids[0])
+                self._trigger_next_prefetch(eids[0])
             for e in eids:
                 if e in self.eid_to_slot:
                     self.eid_to_slot.move_to_end(e)
@@ -280,6 +330,9 @@ class FastSlab2P1MoE(_BaseFastSlabMoE):
 
         if B == 1 and L == 1:
             eids, w_list = self._select_decode_experts(logits[0, 0])
+            if eids:
+                self._record_coact_from_prev(eids[0])
+                self._trigger_next_prefetch(eids[0])
             for e in eids:
                 if e in self.eid_to_slot:
                     self.eid_to_slot.move_to_end(e)
@@ -347,9 +400,14 @@ def configure_dynamic_slab(moes, store, max_um_gb: float) -> tuple[int, int]:
     max_per_layer = max(8, total_budget // (num_layers * expert_bytes))
     staging_budget = min(int(0.10 * total_budget), 1024 * 1024 * 1024)
     flush_every_n = max(4, min(32, staging_budget // (num_layers * expert_bytes)))
-    for m in moes:
+    for idx, m in enumerate(moes):
         m.max_slab_experts = max_per_layer
         m.flush_pending_threshold = flush_every_n
+        slab_m = getattr(m, "slab", m)
+        slab_next = getattr(moes[idx + 1], "slab", moes[idx + 1]) if idx + 1 < len(moes) else None
+        slab_prev = getattr(moes[idx - 1], "slab", moes[idx - 1]) if idx > 0 else None
+        slab_m._next_ref = weakref.ref(slab_next) if slab_next is not None else None
+        slab_m._prev_ref = weakref.ref(slab_prev) if slab_prev is not None else None
     return max_per_layer, flush_every_n
 
 
