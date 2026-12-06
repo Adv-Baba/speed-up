@@ -7,7 +7,7 @@ name = "nplus1-moe"
 version = "0.1.0"
 description = "2+1-bit and 4+1-bit True/False sparse Metal quantization + Required-Pattern SSD streaming for MoE LLMs on Apple Silicon"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "mlx>=0.32.2",
