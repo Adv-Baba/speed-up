@@ -51,20 +51,8 @@ def load_nplus1_vlm(
     tc = cfg.get("text_config", cfg)
     num_experts = tc.get("num_experts", tc.get("n_routed_experts"))
 
-    # Load model skeleton + dense weights (vision_tower + text dense core)
-    model = load_model(model_dir, lazy=True)
-    dense_weights = mx.load(str(model_dir / "dense_weights.safetensors"))
-    if hasattr(model, "sanitize"):
-        dense_weights = model.sanitize(dense_weights)
-
-    q_cfg = cfg.get("quantization", tc.get("quantization", {"bits": 4, "group_size": 64}))
-    quant_prefixes = {k.rsplit(".scales", 1)[0] for k in dense_weights if k.endswith(".scales")}
-
-    def _quant_pred(p, m):
-        return p in quant_prefixes and hasattr(m, "to_quantized")
-
-    nn.quantize(model, group_size=q_cfg["group_size"], bits=q_cfg["bits"], class_predicate=_quant_pred)
-    model.load_weights(list(dense_weights.items()), strict=False)
+    # Load model skeleton + dense weights (vision_tower + text dense core) without requiring SSD MoE experts
+    model = load_model(model_dir, lazy=True, strict=False)
 
     if mode == "4p1":
         store = Q4P1SSDStore(pack_path, nocache=True, io_threads=io_threads)

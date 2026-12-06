@@ -63,9 +63,12 @@ def main():
     t_gen = time.perf_counter()
     output = vlm_generate(model, processor, formatted, image=images if images else None, max_tokens=args.max_tokens, verbose=False)
     dt = time.perf_counter() - t_gen
-    print("\n" + str(output))
+    text = output.text if hasattr(output, "text") else str(output)
+    tps = getattr(output, "generation_tps", 0.0)
+    peak_gb = getattr(output, "peak_memory", 0.0)
+    print("\n" + text)
     skipped = sum(getattr(m, "layers_skipped", 0) for m in moes)
-    print(f"\n[Done in {dt:.1f}s | layers_skipped={skipped}]")
+    print(f"\n[Done in {dt:.1f}s | {tps:.1f} tok/s | peak_mem={peak_gb:.2f} GB | layers_skipped={skipped}]")
     store.close()
 
 
