@@ -1,5 +1,7 @@
 # speed-up (`nplus1-moe`)
 
+[![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/mrRak)
+
 **Run 80B+ Mixture-of-Experts (MoE) LLMs on Apple Silicon Macs without loading the full model into RAM.**
 
 This repository implements the **`2+1`-bit (`2.0 bpw`)** and **`4+1`-bit (`3.0 bpw`)** **True/False Sorted Sparse Quantization** design pattern combined with:
@@ -182,6 +184,16 @@ x = mx.random.normal((1, 2048)).astype(mx.float16)
 y = q2p1_batched_matvec(x, mx.array(masks), mx.array(vals), mx.array(scales))
 mx.eval(y)
 ```
+
+---
+
+## Support This Project
+
+If you find `speed-up` (`2+1`-bit / `4+1`-bit sparse Metal quantization) useful and would like to support further open-source work:
+
+[![Donate via PayPal](https://img.shields.io/badge/Donate_via_PayPal-@mrRak-00457C?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/mrRak)
+
+PayPal: **[@mrRak](https://paypal.me/mrRak)** (`https://paypal.me/mrRak`)
 
 ---
 
