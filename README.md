@@ -102,10 +102,30 @@ python3 scripts/convert.py \
 
 ```bash
 python3 scripts/convert.py \
-  --model mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit \
-  --out ./models/qwen80b-4p1 \
+  --repo mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit \
+  --out-dir ./models/qwen80b-4p1 \
   --bits 4p1 \
   --delete-shards
+```
+
+### Option C: Convert Directly from GGUF (Local File, Shards, or HuggingFace GGUF Repo)
+
+`scripts/convert.py` includes a built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`) that streams one expert at a time directly into `4+1`-bit or `2+1`-bit:
+
+```bash
+# Directly from a HuggingFace GGUF repo:
+python3 scripts/convert.py \
+  --repo huihui-ai/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF \
+  --gguf-pattern Q4_K_M \
+  --out-dir ./models/deepseek-v4-4p1 \
+  --bits 4p1 \
+  --delete-shards
+
+# Or from a local .gguf file (or folder of split .gguf shards):
+python3 scripts/convert.py \
+  --gguf ./path/to/model.gguf \
+  --out-dir ./models/my-gguf-4p1 \
+  --bits 4p1
 ```
 
 > **Tip:** `--delete-shards` removes each downloaded HuggingFace `.safetensors` shard immediately after converting it, keeping your peak disk usage low (only ~5 GB temporary overhead above the final converted size). You can also point `--model` at any local directory or any `mlx-lm` MoE model on HuggingFace.

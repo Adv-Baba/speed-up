@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""ONE-TIME Model Converter: HuggingFace MLX MoE Checkpoint -> Custom 2+1-bit or 4+1-bit SSD Packfile.
+"""ONE-TIME Model Converter: HuggingFace MLX Safetensors OR GGUF MoE -> Custom 2+1-bit or 4+1-bit SSD Packfile.
 
-Run this ONCE per model before chatting! Once converted, `scripts/chat.py` loads in ~0.4s
-and streams only the required experts on demand from SSD into Unified Memory.
+Run this ONCE per model before chatting or serving via API! Once converted, `scripts/chat.py`,
+`scripts/serve.py`, and `NPlus1Engine` load in ~0.4s and stream only the required experts from SSD.
 
 Examples:
-  # Convert Qwen3-Next-80B-A3B to Custom 2+1-bit (19.5 GB SSD, 2.0 bpw):
+  # 1. HuggingFace MLX Safetensors -> Custom 2+1-bit (2.0 bpw) or 4+1-bit (3.0 bpw):
   python3 scripts/convert.py \
       --repo mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit \
       --out-dir ./models/qwen3-next-80b \
-      --bits 2p1 --delete-shards
+      --bits 4p1 --delete-shards
 
-  # Convert Qwen3-Next-80B-A3B to Custom 4+1-bit (29.3 GB SSD, 3.0 bpw):
+  # 2. Local GGUF file (or folder of split GGUF shards) -> Custom 4+1-bit (3.0 bpw):
   python3 scripts/convert.py \
-      --repo mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit \
-      --out-dir ./models/qwen3-next-80b \
+      --gguf ./path/to/model-Q4_K_M.gguf \
+      --out-dir ./models/deepseek-v4-4p1 \
+      --bits 4p1
+
+  # 3. Direct HuggingFace GGUF repo -> Custom 4+1-bit (3.0 bpw):
+  python3 scripts/convert.py \
+      --repo huihui-ai/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF \
+      --gguf-pattern Q4_K_M \
+      --out-dir ./models/deepseek-v4-4p1 \
       --bits 4p1 --delete-shards
 """
 
@@ -36,6 +43,7 @@ import mlx.core as mx
 import numpy as np
 from huggingface_hub import hf_hub_download
 
+from nplus1_moe.gguf_reader import GGUFReader
 from nplus1_moe.q2p1 import (
     HEADER_SIZE,
     LEVELS_8_32,
@@ -64,6 +72,26 @@ def _fetch_file(repo: str, filename: str, dest: Path) -> bool:
         return False
 
 
+def _list_hf_gguf_files(repo: str, pattern: str | None) -> list[str]:
+    url = f"https://huggingface.co/api/models/{repo}"
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+    with urllib.request.urlopen(req) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+    ggufs = sorted(s["rfilename"] for s in info.get("siblings", []) if s["rfilename"].endswith(".gguf"))
+    if pattern:
+        matched = [f for f in ggufs if pattern.lower() in f.lower()]
+        if not matched:
+            raise FileNotFoundError(
+                f"No GGUF files matching '{pattern}' in {repo}. Available: {ggufs[:10]}"
+            )
+        return matched
+    if not ggufs:
+        raise FileNotFoundError(f"No .gguf files found in {repo}")
+    # Prefer Q4_K_M if multiple quantizations exist and no pattern specified
+    q4km = [f for f in ggufs if "q4_k_m" in f.lower()]
+    return q4km if q4km else [ggufs[0]]
+
+
 def _dequant(tensors: dict[str, mx.array], prefix: str, bits: int, group_size: int) -> mx.array:
     w = tensors[f"{prefix}.weight"]
     if f"{prefix}.scales" in tensors:
@@ -77,25 +105,165 @@ def _dequant(tensors: dict[str, mx.array], prefix: str, bits: int, group_size: i
     return w
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="ONE-TIME converter: HF MLX MoE model -> Custom 2+1-bit or 4+1-bit SSD packfile"
+def _build_layout_and_header(bits: str, k_active: int, total_slots: int, d_model: int, d_ff: int, out_dir: Path):
+    if bits == "4p1":
+        layout = Q4P1PacketLayout.build(d_model, d_ff)
+        pack_path = out_dir / "experts_4p1bit_k16.bin"
+        header = bytearray(HEADER_SIZE)
+        header[:28] = struct.pack("<8sIIIII", MAGIC_4P1, 1, total_slots, d_model, d_ff, layout.aligned_bytes)
+    else:
+        layout = Q2P1PacketLayout.build(d_model, d_ff, k_active=k_active)
+        pack_path = out_dir / f"experts_2p1bit_k{k_active}.bin"
+        lut = (LEVELS_16_32 if k_active == 16 else LEVELS_8_32).astype(np.float16)
+        header = bytearray(HEADER_SIZE)
+        header[:32] = struct.pack(
+            "<8sIIIIII", MAGIC_2P1, 1, total_slots, d_model, d_ff, k_active, layout.aligned_bytes
+        )
+        header[64 : 64 + 8] = lut.tobytes()
+    return layout, pack_path, header
+
+
+def _encode_packet(bits: str, k_active: int, layout, wg_np: np.ndarray, wu_np: np.ndarray, wd_np: np.ndarray) -> bytes:
+    if bits == "4p1":
+        gm, gv, gsc = quantize_4p1bit_sorted(wg_np, 16)
+        um, uv, usc = quantize_4p1bit_sorted(wu_np, 16)
+        dm, dv, dsc = quantize_4p1bit_sorted(wd_np, 16)
+    else:
+        gm, gv, gsc, _ = quantize_2p1bit_sorted(wg_np, k_active)
+        um, uv, usc, _ = quantize_2p1bit_sorted(wu_np, k_active)
+        dm, dv, dsc, _ = quantize_2p1bit_sorted(wd_np, k_active)
+    buf = bytearray(layout.aligned_bytes)
+    tmap = {
+        "gate_mask": gm, "gate_val": gv, "gate_scale": gsc,
+        "up_mask": um,   "up_val": uv,   "up_scale": usc,
+        "down_mask": dm, "down_val": dv, "down_scale": dsc,
+    }
+    for name, s, e, _sh, dt in layout.slices:
+        buf[s:e] = np.ascontiguousarray(tmap[name], dtype=dt).tobytes()
+    return bytes(buf)
+
+
+def convert_from_gguf(args, out_dir: Path) -> None:
+    """Stream MoE experts directly from local or HuggingFace GGUF file(s) -> 2+1-bit or 4+1-bit SSD packfile."""
+    downloaded_paths: list[Path] = []
+    if args.gguf:
+        src = Path(args.gguf)
+        if src.is_dir():
+            gguf_paths = sorted(src.glob("*.gguf"))
+        elif src.is_file():
+            gguf_paths = [src]
+        else:
+            gguf_paths = sorted(Path().glob(args.gguf))
+        if not gguf_paths:
+            raise FileNotFoundError(f"No .gguf files found at {args.gguf}")
+    else:
+        remote_files = _list_hf_gguf_files(args.repo, args.gguf_pattern)
+        print(f"Downloading {len(remote_files)} GGUF file(s) from {args.repo}: {remote_files}")
+        gguf_paths = []
+        for rf in remote_files:
+            sp = Path(hf_hub_download(args.repo, rf))
+            gguf_paths.append(sp)
+            downloaded_paths.append(sp)
+
+    t_all = time.perf_counter()
+    with GGUFReader(gguf_paths) as reader:
+        moe_info = reader.detect_moe_layout()
+        layers: list[int] = moe_info["layers"]
+        if args.max_layers > 0:
+            layers = layers[: args.max_layers]
+        num_layers = len(layers)
+        num_experts = moe_info["num_experts"]
+        d_model = moe_info["d_model"]
+        d_ff = moe_info["d_ff"]
+        kind = moe_info["kind"]
+        total_slots = num_layers * num_experts
+
+        layout, pack_path, header = _build_layout_and_header(
+            args.bits, args.k_active, total_slots, d_model, d_ff, out_dir
+        )
+
+        print(
+            f"[ONE-TIME GGUF CONVERSION] arch={moe_info['arch']} ({kind}) -> {pack_path.name} ({args.bits}, {args.k_active}:32)\n"
+            f"  {num_layers} MoE layers x {num_experts} experts ({total_slots:,} total) | "
+            f"d_model={d_model}, d_ff={d_ff} | {layout.aligned_bytes / 1e3:.1f} KB/expert | "
+            f"SSD Packfile ~{(HEADER_SIZE + total_slots * layout.aligned_bytes) / 1e9:.2f} GB"
+        )
+
+        fd = os.open(str(pack_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+        os.pwrite(fd, header, 0)
+
+        def _encode_gguf_expert(item):
+            layer_idx, eid = item
+            if kind == "stacked":
+                wg = reader.read_expert_slice(f"blk.{layer_idx}.ffn_gate_exps.weight", eid)
+                wu = reader.read_expert_slice(f"blk.{layer_idx}.ffn_up_exps.weight", eid)
+                wd = reader.read_expert_slice(f"blk.{layer_idx}.ffn_down_exps.weight", eid)
+            else:
+                wg = reader.read_tensor(f"blk.{layer_idx}.ffn_gate.{eid}.weight")
+                wu = reader.read_tensor(f"blk.{layer_idx}.ffn_up.{eid}.weight")
+                wd = reader.read_tensor(f"blk.{layer_idx}.ffn_down.{eid}.weight")
+            pkt = _encode_packet(args.bits, args.k_active, layout, wg, wu, wd)
+            return eid, pkt
+
+        pool = ThreadPoolExecutor(max_workers=args.workers)
+        for slot_l, layer_idx in enumerate(layers):
+            t_l = time.perf_counter()
+            tasks = [(layer_idx, eid) for eid in range(num_experts)]
+            for eid, pkt in pool.map(_encode_gguf_expert, tasks):
+                os.pwrite(fd, pkt, HEADER_SIZE + (slot_l * num_experts + eid) * layout.aligned_bytes)
+            print(
+                f"  [MoE Layer {slot_l + 1:2d}/{num_layers} (blk.{layer_idx})] "
+                f"encoded {num_experts} experts in {time.perf_counter() - t_l:.1f}s"
+            )
+
+        pool.shutdown(wait=True)
+        os.fsync(fd)
+        os.close(fd)
+
+        # Save GGUF metadata summary alongside the packfile
+        meta_out = {
+            "source_format": "gguf",
+            "architecture": moe_info["arch"],
+            "moe_layout": kind,
+            "moe_layers": layers,
+            "num_experts": num_experts,
+            "d_model": d_model,
+            "d_ff": d_ff,
+            "bits": args.bits,
+            "k_active": args.k_active,
+            "packfile": pack_path.name,
+        }
+        (out_dir / "gguf_metadata.json").write_text(json.dumps(meta_out, indent=2))
+
+        # Optionally export non-expert dense weights to safetensors
+        if not args.skip_dense:
+            dense_path = out_dir / "dense_weights_gguf.safetensors"
+            dense_tensors: dict[str, mx.array] = {}
+            for name in reader.tensors:
+                if "_exps." in name or ".ffn_gate." in name or ".ffn_up." in name or ".ffn_down." in name:
+                    continue
+                arr = reader.read_tensor(name).astype(np.float16)
+                dense_tensors[name] = mx.array(arr)
+            if dense_tensors:
+                mx.save_safetensors(str(dense_path), dense_tensors)
+                print(f"  Dense weights exported: {dense_path} ({dense_path.stat().st_size / 1e9:.2f} GB)")
+
+    if args.delete_shards and downloaded_paths:
+        for sp in downloaded_paths:
+            try:
+                sp.resolve().unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    print(
+        f"\nOne-time GGUF conversion complete in {time.perf_counter() - t_all:.1f}s!\n"
+        f"  SSD Packfile: {pack_path} ({pack_path.stat().st_size / 1e9:.2f} GB)\n"
+        f"  Metadata:     {out_dir / 'gguf_metadata.json'}"
     )
-    parser.add_argument("--repo", default="mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit")
-    parser.add_argument("--out-dir", default="./models/qwen3-next-80b")
-    parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1"], help="2p1 (2.0 bpw) or 4p1 (3.0 bpw)")
-    parser.add_argument("--k-active", type=int, default=16, choices=[8, 16], help="Active True weights per 32 (16 = 50% skip)")
-    parser.add_argument("--max-layers", type=int, default=0, help="0 = all layers")
-    parser.add_argument("--delete-shards", action="store_true", help="Delete each HF shard right after encoding")
-    parser.add_argument("--workers", type=int, default=8)
-    args = parser.parse_args()
 
-    if args.bits == "4p1" and args.k_active != 16:
-        raise ValueError("4+1-bit currently supports --k-active 16 (50% skip, 3.0 bpw).")
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+def convert_from_safetensors(args, out_dir: Path) -> None:
+    """Stream HuggingFace MLX Safetensors MoE shards -> 2+1-bit or 4+1-bit SSD packfile."""
     assert _fetch_file(args.repo, "config.json", out_dir / "config.json"), "Failed to fetch config.json"
     assert _fetch_file(args.repo, "model.safetensors.index.json", out_dir / "model.safetensors.index.json"), "Failed to fetch index"
     for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
@@ -111,7 +279,7 @@ def main():
     num_layers = tc["num_hidden_layers"]
     if args.max_layers > 0:
         num_layers = min(num_layers, args.max_layers)
-    num_experts = tc["num_experts"]
+    num_experts = tc.get("num_experts", tc.get("n_routed_experts"))
     d_model = tc["hidden_size"]
     d_ff = tc["moe_intermediate_size"]
 
@@ -119,18 +287,9 @@ def main():
     layer_root = sample_key.split(".layers.0.")[0] + ".layers."
     total_slots = num_layers * num_experts
 
-    if args.bits == "4p1":
-        layout = Q4P1PacketLayout.build(d_model, d_ff)
-        pack_path = out_dir / "experts_4p1bit_k16.bin"
-        header = bytearray(HEADER_SIZE)
-        header[:28] = struct.pack("<8sIIIII", MAGIC_4P1, 1, total_slots, d_model, d_ff, layout.aligned_bytes)
-    else:
-        layout = Q2P1PacketLayout.build(d_model, d_ff, k_active=args.k_active)
-        pack_path = out_dir / f"experts_2p1bit_k{args.k_active}.bin"
-        lut = (LEVELS_16_32 if args.k_active == 16 else LEVELS_8_32).astype(np.float16)
-        header = bytearray(HEADER_SIZE)
-        header[:32] = struct.pack("<8sIIIIII", MAGIC_2P1, 1, total_slots, d_model, d_ff, args.k_active, layout.aligned_bytes)
-        header[64 : 64 + 8] = lut.tobytes()
+    layout, pack_path, header = _build_layout_and_header(
+        args.bits, args.k_active, total_slots, d_model, d_ff, out_dir
+    )
 
     print(
         f"[ONE-TIME CONVERSION] {args.repo} -> {pack_path.name} ({args.bits}, {args.k_active}:32)\n"
@@ -155,23 +314,7 @@ def main():
 
     def _encode_one(item):
         eid, wg_np, wu_np, wd_np = item
-        if args.bits == "4p1":
-            gm, gv, gsc = quantize_4p1bit_sorted(wg_np, 16)
-            um, uv, usc = quantize_4p1bit_sorted(wu_np, 16)
-            dm, dv, dsc = quantize_4p1bit_sorted(wd_np, 16)
-        else:
-            gm, gv, gsc, _ = quantize_2p1bit_sorted(wg_np, args.k_active)
-            um, uv, usc, _ = quantize_2p1bit_sorted(wu_np, args.k_active)
-            dm, dv, dsc, _ = quantize_2p1bit_sorted(wd_np, args.k_active)
-        buf = bytearray(layout.aligned_bytes)
-        tmap = {
-            "gate_mask": gm, "gate_val": gv, "gate_scale": gsc,
-            "up_mask": um,   "up_val": uv,   "up_scale": usc,
-            "down_mask": dm, "down_val": dv, "down_scale": dsc,
-        }
-        for name, s, e, _sh, dt in layout.slices:
-            buf[s:e] = np.ascontiguousarray(tmap[name], dtype=dt).tobytes()
-        return eid, bytes(buf)
+        return eid, _encode_packet(args.bits, args.k_active, layout, wg_np, wu_np, wd_np)
 
     pool = ThreadPoolExecutor(max_workers=args.workers)
     for l in range(num_layers):
@@ -235,6 +378,35 @@ def main():
         f"Now chat anytime with:\n"
         f"  python3 scripts/chat.py --model-dir {out_dir} --bits {args.bits}"
     )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="ONE-TIME converter: HF MLX Safetensors OR GGUF MoE -> Custom 2+1-bit or 4+1-bit SSD packfile"
+    )
+    parser.add_argument("--repo", default="mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit", help="HuggingFace repo ID (safetensors or GGUF)")
+    parser.add_argument("--gguf", default=None, help="Local .gguf file, directory of shards, or glob pattern")
+    parser.add_argument("--gguf-pattern", default=None, help="Substring to select GGUF file(s) from a HF GGUF repo (e.g. Q4_K_M)")
+    parser.add_argument("--out-dir", default="./models/qwen3-next-80b")
+    parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1"], help="2p1 (2.0 bpw) or 4p1 (3.0 bpw)")
+    parser.add_argument("--k-active", type=int, default=16, choices=[8, 16], help="Active True weights per 32 (16 = 50% skip)")
+    parser.add_argument("--max-layers", type=int, default=0, help="0 = all layers")
+    parser.add_argument("--delete-shards", action="store_true", help="Delete downloaded HF shards right after encoding")
+    parser.add_argument("--skip-dense", action="store_true", help="(GGUF mode) Only write the 2+1/4+1 expert packfile")
+    parser.add_argument("--workers", type=int, default=8)
+    args = parser.parse_args()
+
+    if args.bits == "4p1" and args.k_active != 16:
+        raise ValueError("4+1-bit currently supports --k-active 16 (50% skip, 3.0 bpw).")
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    is_gguf = bool(args.gguf or args.gguf_pattern or args.repo.lower().endswith("-gguf"))
+    if is_gguf:
+        convert_from_gguf(args, out_dir)
+    else:
+        convert_from_safetensors(args, out_dir)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from .q4p1 import (
 )
 from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE, load_nplus1_model
 from .api import EngineStats, GenerationResult, NPlus1Engine
+from .gguf_reader import GGUFReader, GGUFTensorInfo, dequantize_ggml
 
 __all__ = [
     "Q2P1PacketLayout",
@@ -34,4 +35,7 @@ __all__ = [
     "NPlus1Engine",
     "GenerationResult",
     "EngineStats",
+    "GGUFReader",
+    "GGUFTensorInfo",
+    "dequantize_ggml",
 ]
