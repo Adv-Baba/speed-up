@@ -2,13 +2,14 @@
 
 [![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-00457C?logo=paypal&logoColor=white)](https://paypal.me/mrRak)
 
-**Run 80B+ Mixture-of-Experts (MoE) LLMs on Apple Silicon Macs without loading the full model into RAM.**
+**Run 30B–300B+ Mixture-of-Experts (MoE) Text & Vision-Language LLMs on Apple Silicon Macs without loading the full model into RAM.**
 
-This repository implements the **`2+1`-bit (`2.0 bpw`)** and **`4+1`-bit (`3.0 bpw`)** **True/False Sorted Sparse Quantization** design pattern combined with:
+This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`~2.2 bpw`)**, and **`4+1`-bit (`3.0 bpw`)** **True/False Sorted Sparse Quantization** design patterns combined with:
 
 - **Apple Metal `ctz()` bit-skipping kernels** — skip 50% of weights (`0` bits in the mask) in hardware, cutting memory bandwidth and FLOPs in half.
 - **2-Launch Zero-Copy Fused MoE Metal Kernels** — fuse `gate + up + SiLU` in Launch 1 and `down + router weighted sum` in Launch 2 directly from a contiguous Unified Memory slab.
-- **Required-Pattern-Only SSD Streaming** — load only the tiny dense core (`~1.36 GB`) at startup (`~0.4s`), then fetch only the exact active experts from 4 KB-aligned SSD files on demand, with an LRU `--max-um-gb` memory cap.
+- **Required-Pattern-Only SSD Streaming + True O(1) LRU + Universal Memory Guard** — load only the tiny dense core (`~1.3–4.4 GB`) at startup (`~0.5s`), stream only active experts from 4 KB-aligned SSD files, auto-clamp RAM to Apple Metal's safe ceiling, and dynamically calculate flush intervals from model size.
+- **Vision-Language (`Text + Image → Text`) & Direct GGUF Support** — supports `Qwen3-VL` MoE models via `mlx-vlm` and direct `.gguf` → `n+1`-bit conversion (including `DeepSeek-V4-Flash` with full long-context KV Compressor & Indexer).
 
 ---
 
@@ -32,6 +33,7 @@ Every group of **32 weights** is magnitude-sorted into the top-16 **True** (kept
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Standard 4-bit** | none | 32 × 4-bit | `4.5 bpw` | `43.5 GB` | Baseline reference |
 | **`4+1`-bit (`16:32`)** | `uint32` (1 bit/wt) | `uint64` (16 × 4-bit) | **`3.0 bpw`** | **`29.3 GB`** | Near-lossless quality (`93.2%` Top-1 match) |
+| **`3+1` Dynamic-LSB** | `uint32` (1 bit/wt) | `uint32` (16 × 2-bit) + rank-16 context `b0` | **`~2.2 bpw`** | **`~22 GB`** | Higher accuracy than `2+1` + dynamic layer skip (great for VLMs!) |
 | **`2+1`-bit (`16:32`)** | `uint32` (1 bit/wt) | `uint32` (16 × 2-bit) | **`2.0 bpw`** | **`19.5 GB`** | Maximum speed & smallest SSD/RAM footprint |
 
 During inference, the Apple Metal kernel loops **only 16 times** per 32-weight block using `ctz(mask)` (Count Trailing Zeros) and `mask &= mask - 1` to jump straight to active lanes — zero wasted multiplies on pruned weights.
@@ -58,6 +60,15 @@ During inference, the Apple Metal kernel loops **only 16 times** per 32-weight b
 | **SSD Read Bandwidth** | `26.3 MB/tok` | **`8.6 MB/tok`** |
 | **Unified Memory (Peak)** | `~6.5 GB` | `~8.3 – 10.0 GB` (capped via `--max-um-gb`) |
 
+### 3. Vision-Language MoE (`Qwen3-VL-30B-A3B-Instruct`, `3+1` Dynamic-LSB, Text + Image → Text)
+
+| Metric | Measured Result (`test_desk.jpg` Vision + OCR) |
+| :--- | :---: |
+| **Model Load Time** | **`0.48 s`** (`~8.9 GB` SSD packfile) |
+| **Decode Speed** | **`13.2 – 14.1 tok/s`** |
+| **Peak Unified Memory** | **`11.45 GB`** |
+| **Vision + OCR Accuracy** | **8 / 8 objects + exact handwritten OCR (`"3+1 MoE Ready!"`)** |
+
 ---
 
 ## Prerequisites
@@ -68,14 +79,19 @@ During inference, the Apple Metal kernel loops **only 16 times** per 32-weight b
 
 ```bash
 pip install -r requirements.txt
+# Optional — for Vision-Language (Text + Image -> Text) MoE models:
+pip install --no-deps mlx-vlm
 ```
 
-### Quick 3-Second Sanity Check (No Model Download Required)
+### Quick 3-Second Sanity Checks (No Model Download Required)
 
-Verify that both the **`2+1`-bit** and **`4+1`-bit** fused Apple Metal kernels compile and match FP32 reference outputs (`rel_err < 2e-3`):
+Verify the **`2+1`-bit**, **`3+1` Dynamic-LSB**, **`4+1`-bit**, **GGUF**, and **API** self-tests:
 
 ```bash
 python3 scripts/test_kernels.py
+python3 scripts/test_3p1.py
+python3 scripts/test_gguf.py
+python3 scripts/test_api.py
 ```
 
 ---
@@ -92,8 +108,8 @@ python3 scripts/test_kernels.py
 
 ```bash
 python3 scripts/convert.py \
-  --model mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit \
-  --out ./models/qwen80b-2p1 \
+  --repo mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit \
+  --out-dir ./models/qwen80b-2p1 \
   --bits 2p1 \
   --delete-shards
 ```
@@ -108,24 +124,33 @@ python3 scripts/convert.py \
   --delete-shards
 ```
 
-### Option C: Convert Directly from GGUF (Local File, Shards, or HuggingFace GGUF Repo)
-
-`scripts/convert.py` includes a built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`) that streams one expert at a time directly into `4+1`-bit or `2+1`-bit:
+### Option C: Convert a Vision-Language MoE (`Text + Image → Text`) to `3+1` Dynamic-LSB (`~8.9 GB` for 30B)
 
 ```bash
-# Directly from a HuggingFace GGUF repo:
+python3 scripts/convert.py \
+  --repo mlx-community/Qwen3-VL-30B-A3B-Instruct-4bit \
+  --out-dir ./models/qwen3-vl-30b \
+  --bits 3p1 --lsb-rank 16 \
+  --delete-shards
+```
+
+### Option D: Convert Directly from GGUF (Local File, Shards, or HuggingFace GGUF Repo)
+
+`scripts/convert.py` includes a built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`) that streams one expert at a time directly into `4+1`-bit, `3+1`-bit, or `2+1`-bit:
+
+```bash
+# Directly from a HuggingFace GGUF repo (e.g., DeepSeek-V4-Flash):
 python3 scripts/convert.py \
   --repo huihui-ai/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF \
-  --gguf-pattern Q4_K_M \
+  --gguf-pattern DeepSeek-V4-Flash-Q4_K-0731.gguf \
   --out-dir ./models/deepseek-v4-4p1 \
   --bits 4p1 \
   --delete-shards
 
-# Or from a local .gguf file (or folder of split .gguf shards):
-python3 scripts/convert.py \
-  --gguf ./path/to/model.gguf \
-  --out-dir ./models/my-gguf-4p1 \
-  --bits 4p1
+# Quantize DeepSeek-V4 GGUF dense weights (14.6 GB FP16 -> 4.4 GB 4-bit) + fetch tokenizer:
+python3 scripts/prepare_deepseek4.py \
+  --model-dir ./models/deepseek-v4-4p1 \
+  --bits 4 --delete-fp16-dense
 ```
 
 > **Tip:** `--delete-shards` removes each downloaded HuggingFace `.safetensors` shard immediately after converting it, keeping your peak disk usage low (only ~5 GB temporary overhead above the final converted size). You can also point `--model` at any local directory or any `mlx-lm` MoE model on HuggingFace.
@@ -152,6 +177,23 @@ python3 scripts/chat.py \
   --model-dir ./models/qwen80b-4p1 \
   --bits 4p1 \
   --max-um-gb 16
+```
+
+### Vision-Language (`Text + Image → Text`) Chat with `3+1` Dynamic-LSB
+
+```bash
+# Interactive multi-turn Vision + Text chat (warm GPU slab, switch images with /image):
+python3 scripts/vlm_chat.py \
+  --model-dir ./models/qwen3-vl-30b \
+  --bits 3p1 --max-um-gb 12.0 \
+  --image ./photo.jpg
+
+# Or one-shot image Q&A:
+python3 scripts/vlm_chat.py \
+  --model-dir ./models/qwen3-vl-30b \
+  --bits 3p1 --max-um-gb 12.0 \
+  --image ./photo.jpg \
+  --prompt "Describe this image in detail."
 ```
 
 ### Useful Chat Flags & Commands
@@ -255,20 +297,28 @@ Available endpoints: `GET /health`, `GET /stats`, `GET /v1/models`, `POST /v1/co
 ```text
 speed-up/
 ├── nplus1_moe/
-│   ├── __init__.py       # Package exports
-│   ├── api.py            # High-level NPlus1Engine Python API (generate, stream, stats)
-│   ├── q2p1.py           # 2+1-bit (2.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
-│   ├── q4p1.py           # 4+1-bit (3.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
-│   └── moe_runtime.py    # Zero-copy contiguous GPU slab, LRU eviction, mlx-lm loader
+│   ├── __init__.py          # Package exports
+│   ├── api.py               # High-level NPlus1Engine Python API (generate, stream, stats)
+│   ├── q2p1.py              # 2+1-bit (2.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
+│   ├── q3p1.py              # 3+1 Dynamic-LSB (~2.2 bpw) quantizer, SSD store, dynamic layer skip
+│   ├── q4p1.py              # 4+1-bit (3.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
+│   ├── moe_runtime.py       # Zero-copy True LRU GPU slab, dynamic N-step flush, Metal memory guard
+│   ├── deepseek4.py         # Native DeepSeek-V4-Flash MLX runtime (mHC, KV Compressor + Indexer)
+│   ├── vlm_runtime.py       # Vision-Language (Text + Image -> Text) MoE loader via mlx-vlm
+│   └── gguf_reader.py       # Zero-dependency memory-mapped GGUF v2/v3 reader & dequantizer
 ├── scripts/
-│   ├── convert.py        # ONE-TIME offline HuggingFace shard-by-shard converter (2p1 / 4p1)
-│   ├── serve.py          # OpenAI-compatible HTTP API server (zero extra dependencies)
-│   ├── chat.py           # Interactive terminal chat CLI with memory cap & prompt_toolkit
-│   ├── test_kernels.py   # Fast (<3s) standalone Metal kernel correctness self-test
-│   └── test_api.py       # Fast (<1s) unit test for NPlus1Engine & HTTP API server
-├── pyproject.toml        # Pip-installable package config
+│   ├── convert.py           # ONE-TIME offline Safetensors/GGUF converter (2p1 / 3p1 / 4p1)
+│   ├── prepare_deepseek4.py # 4-bit dense quantizer + tokenizer fetcher for GGUF DeepSeek-V4
+│   ├── chat.py              # Interactive terminal chat CLI with auto-context reset & memory guard
+│   ├── vlm_chat.py          # Interactive & one-shot Vision-Language (Text + Image -> Text) CLI
+│   ├── serve.py             # OpenAI-compatible HTTP API server (zero extra dependencies)
+│   ├── test_kernels.py      # Fast (<3s) standalone 2+1 & 4+1 Metal kernel self-test
+│   ├── test_3p1.py          # Fast (<3s) 3+1 Dynamic-LSB & Dynamic Layer Skip self-test
+│   ├── test_gguf.py         # Fast (<1s) GGUF v3 reader & dequantizer self-test
+│   └── test_api.py          # Fast (<1s) NPlus1Engine & HTTP server unit test
+├── pyproject.toml           # Pip-installable package config
 ├── requirements.txt
-├── LICENSE
+├── LICENSE                  # MIT License
 └── README.md
 ```
 
