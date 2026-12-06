@@ -182,43 +182,47 @@ def convert_from_gguf(args, out_dir: Path) -> None:
             args.bits, args.k_active, total_slots, d_model, d_ff, out_dir
         )
 
-        print(
-            f"[ONE-TIME GGUF CONVERSION] arch={moe_info['arch']} ({kind}) -> {pack_path.name} ({args.bits}, {args.k_active}:32)\n"
-            f"  {num_layers} MoE layers x {num_experts} experts ({total_slots:,} total) | "
-            f"d_model={d_model}, d_ff={d_ff} | {layout.aligned_bytes / 1e3:.1f} KB/expert | "
-            f"SSD Packfile ~{(HEADER_SIZE + total_slots * layout.aligned_bytes) / 1e9:.2f} GB"
-        )
-
-        fd = os.open(str(pack_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
-        os.pwrite(fd, header, 0)
-
-        def _encode_gguf_expert(item):
-            layer_idx, eid = item
-            if kind == "stacked":
-                wg = reader.read_expert_slice(f"blk.{layer_idx}.ffn_gate_exps.weight", eid)
-                wu = reader.read_expert_slice(f"blk.{layer_idx}.ffn_up_exps.weight", eid)
-                wd = reader.read_expert_slice(f"blk.{layer_idx}.ffn_down_exps.weight", eid)
-            else:
-                wg = reader.read_tensor(f"blk.{layer_idx}.ffn_gate.{eid}.weight")
-                wu = reader.read_tensor(f"blk.{layer_idx}.ffn_up.{eid}.weight")
-                wd = reader.read_tensor(f"blk.{layer_idx}.ffn_down.{eid}.weight")
-            pkt = _encode_packet(args.bits, args.k_active, layout, wg, wu, wd)
-            return eid, pkt
-
-        pool = ThreadPoolExecutor(max_workers=args.workers)
-        for slot_l, layer_idx in enumerate(layers):
-            t_l = time.perf_counter()
-            tasks = [(layer_idx, eid) for eid in range(num_experts)]
-            for eid, pkt in pool.map(_encode_gguf_expert, tasks):
-                os.pwrite(fd, pkt, HEADER_SIZE + (slot_l * num_experts + eid) * layout.aligned_bytes)
+        expected_size = HEADER_SIZE + total_slots * layout.aligned_bytes
+        if pack_path.exists() and pack_path.stat().st_size == expected_size:
+            print(f"[RESUME] Existing complete packfile found: {pack_path} ({expected_size / 1e9:.2f} GB) — skipping expert encoding!")
+        else:
             print(
-                f"  [MoE Layer {slot_l + 1:2d}/{num_layers} (blk.{layer_idx})] "
-                f"encoded {num_experts} experts in {time.perf_counter() - t_l:.1f}s"
+                f"[ONE-TIME GGUF CONVERSION] arch={moe_info['arch']} ({kind}) -> {pack_path.name} ({args.bits}, {args.k_active}:32)\n"
+                f"  {num_layers} MoE layers x {num_experts} experts ({total_slots:,} total) | "
+                f"d_model={d_model}, d_ff={d_ff} | {layout.aligned_bytes / 1e3:.1f} KB/expert | "
+                f"SSD Packfile ~{expected_size / 1e9:.2f} GB"
             )
 
-        pool.shutdown(wait=True)
-        os.fsync(fd)
-        os.close(fd)
+            fd = os.open(str(pack_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
+            os.pwrite(fd, header, 0)
+
+            def _encode_gguf_expert(item):
+                layer_idx, eid = item
+                if kind == "stacked":
+                    wg = reader.read_expert_slice(f"blk.{layer_idx}.ffn_gate_exps.weight", eid)
+                    wu = reader.read_expert_slice(f"blk.{layer_idx}.ffn_up_exps.weight", eid)
+                    wd = reader.read_expert_slice(f"blk.{layer_idx}.ffn_down_exps.weight", eid)
+                else:
+                    wg = reader.read_tensor(f"blk.{layer_idx}.ffn_gate.{eid}.weight")
+                    wu = reader.read_tensor(f"blk.{layer_idx}.ffn_up.{eid}.weight")
+                    wd = reader.read_tensor(f"blk.{layer_idx}.ffn_down.{eid}.weight")
+                pkt = _encode_packet(args.bits, args.k_active, layout, wg, wu, wd)
+                return eid, pkt
+
+            pool = ThreadPoolExecutor(max_workers=args.workers)
+            for slot_l, layer_idx in enumerate(layers):
+                t_l = time.perf_counter()
+                tasks = [(layer_idx, eid) for eid in range(num_experts)]
+                for eid, pkt in pool.map(_encode_gguf_expert, tasks):
+                    os.pwrite(fd, pkt, HEADER_SIZE + (slot_l * num_experts + eid) * layout.aligned_bytes)
+                print(
+                    f"  [MoE Layer {slot_l + 1:2d}/{num_layers} (blk.{layer_idx})] "
+                    f"encoded {num_experts} experts in {time.perf_counter() - t_l:.1f}s"
+                )
+
+            pool.shutdown(wait=True)
+            os.fsync(fd)
+            os.close(fd)
 
         # Save GGUF metadata summary alongside the packfile
         meta_out = {

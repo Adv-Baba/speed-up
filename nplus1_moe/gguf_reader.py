@@ -49,6 +49,11 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     12: ("Q4_K", 256, 144),
     13: ("Q5_K", 256, 176),
     14: ("Q6_K", 256, 210),
+    24: ("I8", 1, 1),
+    25: ("I16", 1, 2),
+    26: ("I32", 1, 4),
+    27: ("I64", 1, 8),
+    28: ("F64", 1, 8),
     30: ("BF16", 1, 2),
     39: ("MXFP4", 32, 17),
 }
@@ -145,6 +150,17 @@ def dequantize_ggml(raw: np.ndarray, ggml_type: int, shape: tuple[int, ...]) -> 
     if ggml_type == 30:  # BF16
         u16 = raw.view(np.uint16).astype(np.uint32) << 16
         return u16.view(np.float32).reshape(shape)
+
+    if ggml_type == 24:  # I8
+        return raw.view(np.int8).astype(np.float32).reshape(shape)
+    if ggml_type == 25:  # I16
+        return raw.view(np.int16).astype(np.float32).reshape(shape)
+    if ggml_type == 26:  # I32
+        return raw.view(np.int32).astype(np.float32).reshape(shape)
+    if ggml_type == 27:  # I64
+        return raw.view(np.int64).astype(np.float32).reshape(shape)
+    if ggml_type == 28:  # F64
+        return raw.view(np.float64).astype(np.float32).reshape(shape)
 
     if ggml_type == 2:  # Q4_0 (32 weights = 2B f16 scale + 16B nibbles)
         nb = n_elems // 32
