@@ -15,6 +15,7 @@ from .q4p1 import (
     quantize_4p1bit_sorted,
 )
 from .moe_runtime import FastSlab2P1MoE, FastSlab4P1MoE, load_nplus1_model
+from .api import EngineStats, GenerationResult, NPlus1Engine
 
 __all__ = [
     "Q2P1PacketLayout",
@@ -30,4 +31,7 @@ __all__ = [
     "FastSlab2P1MoE",
     "FastSlab4P1MoE",
     "load_nplus1_model",
+    "NPlus1Engine",
+    "GenerationResult",
+    "EngineStats",
 ]

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nplus1-moe"
+version = "0.1.0"
+description = "2+1-bit and 4+1-bit True/False sparse Metal quantization + Required-Pattern SSD streaming for MoE LLMs on Apple Silicon"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "mlx>=0.32.2",
+    "mlx-lm>=0.32.2",
+    "numpy>=2.0.0",
+    "huggingface-hub>=0.25.0",
+    "safetensors>=0.4.5",
+    "prompt_toolkit>=3.0.48",
+]
+
+[project.urls]
+Homepage = "https://github.com/Adv-Baba/speed-up"
+Repository = "https://github.com/Adv-Baba/speed-up"
+
+[tool.setuptools.packages.find]
+include = ["nplus1_moe*"]

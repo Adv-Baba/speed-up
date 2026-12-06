@@ -147,19 +147,106 @@ python3 scripts/chat.py \
 
 ---
 
+## Use in Other Projects (API — No Chat)
+
+Once you have run the **one-time conversion** (`scripts/convert.py`), you can embed the model directly inside any Python project or serve it over HTTP without using the chat CLI.
+
+### Option 1: Direct Python API (`NPlus1Engine`)
+
+Install directly into your project:
+
+```bash
+pip install git+https://github.com/Adv-Baba/speed-up.git
+```
+
+Call the model directly from Python (`generate`, `stream`, `complete_messages`, `stats`):
+
+```python
+from nplus1_moe import NPlus1Engine
+
+# Loads in ~0.4s (0 experts in RAM until needed), capped at 12 GB Unified Memory
+with NPlus1Engine("./models/qwen80b-2p1", bits="2p1", max_um_gb=12.0) as engine:
+    # 1. Single-shot generation
+    res = engine.generate(
+        "Write a Python function to merge two sorted lists.",
+        system="You are a concise coding assistant.",
+        max_tokens=256,
+    )
+    print(res.text)
+    print(f"{res.tokens_per_second:.1f} tok/s | {res.reuse_pct:.1f}% reuse | {res.um_gb:.2f} GB UM")
+
+    # 2. Token streaming (great for web apps, agents, pipelines)
+    for chunk in engine.stream("Explain 2+1-bit quantization in 2 sentences.", max_tokens=128):
+        print(chunk, end="", flush=True)
+
+    # 3. OpenAI-style messages list
+    res2 = engine.complete_messages(
+        [
+            {"role": "system", "content": "Return JSON only."},
+            {"role": "user", "content": "List 3 Apple Silicon chips."},
+        ],
+        max_tokens=128,
+    )
+    print(res2.text)
+```
+
+### Option 2: OpenAI-Compatible Local HTTP API Server (`scripts/serve.py`)
+
+Use the model from **any language** (JavaScript/TypeScript, Go, Rust, Python `openai` SDK, LangChain, `curl`) with zero extra server dependencies:
+
+```bash
+python3 scripts/serve.py \
+  --model-dir ./models/qwen80b-2p1 \
+  --bits 2p1 \
+  --max-um-gb 12 \
+  --port 8000
+```
+
+Call it with `curl` or any OpenAI-compatible client:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Write a 1-line Python quicksort."}],
+    "max_tokens": 128
+  }'
+```
+
+Or with the standard `openai` Python SDK:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local")
+resp = client.chat.completions.create(
+    model="qwen80b-2p1",
+    messages=[{"role": "user", "content": "Hello!"}],
+)
+print(resp.choices[0].message.content)
+```
+
+Available endpoints: `GET /health`, `GET /stats`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (both support `"stream": true`).
+
+---
+
 ## Repository Structure
 
 ```text
 speed-up/
 ├── nplus1_moe/
 │   ├── __init__.py       # Package exports
+│   ├── api.py            # High-level NPlus1Engine Python API (generate, stream, stats)
 │   ├── q2p1.py           # 2+1-bit (2.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
 │   ├── q4p1.py           # 4+1-bit (3.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
 │   └── moe_runtime.py    # Zero-copy contiguous GPU slab, LRU eviction, mlx-lm loader
 ├── scripts/
 │   ├── convert.py        # ONE-TIME offline HuggingFace shard-by-shard converter (2p1 / 4p1)
+│   ├── serve.py          # OpenAI-compatible HTTP API server (zero extra dependencies)
 │   ├── chat.py           # Interactive terminal chat CLI with memory cap & prompt_toolkit
-│   └── test_kernels.py   # Fast (<3s) standalone Metal kernel correctness self-test
+│   ├── test_kernels.py   # Fast (<3s) standalone Metal kernel correctness self-test
+│   └── test_api.py       # Fast (<1s) unit test for NPlus1Engine & HTTP API server
+├── pyproject.toml        # Pip-installable package config
 ├── requirements.txt
 ├── LICENSE
 └── README.md
@@ -167,18 +254,23 @@ speed-up/
 
 ---
 
-## Programmatic Usage
+## Low-Level Kernel Usage
 
 You can also use the `2+1`-bit or `4+1`-bit quantizer and Metal kernels directly in Python:
 
 ```python
 import numpy as np
 import mlx.core as mx
-from nplus1_moe import quantize_q2p1, quantize_q4p1, q2p1_batched_matvec, q4p1_batched_matvec
+from nplus1_moe import (
+    quantize_2p1bit_sorted,
+    quantize_4p1bit_sorted,
+    q2p1_batched_matvec,
+    q4p1_batched_matvec,
+)
 
 # Quantize any (N, K) weight matrix (K divisible by 64)
 W = np.random.randn(512, 2048).astype(np.float32) * 0.02
-masks, vals, scales = quantize_q2p1(W)       # or quantize_q4p1(W)
+masks, vals, scales = quantize_2p1bit_sorted(W)  # or quantize_4p1bit_sorted(W)
 
 x = mx.random.normal((1, 2048)).astype(mx.float16)
 y = q2p1_batched_matvec(x, mx.array(masks), mx.array(vals), mx.array(scales))
