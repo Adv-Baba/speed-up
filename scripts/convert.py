@@ -97,6 +97,26 @@ def _list_hf_gguf_files(repo: str, pattern: str | None) -> list[str]:
     return q4km if q4km else [ggufs[0]]
 
 
+def _list_hf_safetensors(repo: str) -> list[str]:
+    url = f"https://huggingface.co/api/models/{repo}"
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
+    with urllib.request.urlopen(req) as resp:
+        info = json.loads(resp.read().decode("utf-8"))
+    return sorted(s["rfilename"] for s in info.get("siblings", []) if s["rfilename"].endswith(".safetensors"))
+
+
+def _read_remote_safetensors_keys(repo: str, filename: str) -> list[str]:
+    """Read only the JSON header of a remote .safetensors shard via HTTP Range (no full download!)."""
+    url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
+    req1 = urllib.request.Request(url, headers={"User-Agent": "curl/8.0", "Range": "bytes=0-7"})
+    with urllib.request.urlopen(req1) as r1:
+        hdr_len = struct.unpack("<Q", r1.read(8))[0]
+    req2 = urllib.request.Request(url, headers={"User-Agent": "curl/8.0", "Range": f"bytes=8-{8 + hdr_len - 1}"})
+    with urllib.request.urlopen(req2) as r2:
+        hdr = json.loads(r2.read(hdr_len).decode("utf-8"))
+    return [k for k in hdr if k != "__metadata__"]
+
+
 def _dequant(tensors: dict[str, mx.array], prefix: str, bits: int, group_size: int) -> mx.array:
     w = tensors[f"{prefix}.weight"]
     if f"{prefix}.scales" in tensors:
@@ -304,6 +324,17 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
     cfg = json.loads((out_dir / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
     wm: dict[str, str] = json.loads((out_dir / "model.safetensors.index.json").read_text())["weight_map"]
+
+    # Guard against stale upstream model.safetensors.index.json (e.g. Qwen3-VL-30B-A3B-4bit)
+    actual_shards = set(_list_hf_safetensors(args.repo))
+    if actual_shards and not set(wm.values()).issubset(actual_shards):
+        print(f"[Index Repair] Stale index detected in {args.repo}; rebuilding weight_map from {len(actual_shards)} actual shards...")
+        rebuilt_wm: dict[str, str] = {}
+        for sh in sorted(actual_shards):
+            for k in _read_remote_safetensors_keys(args.repo, sh):
+                rebuilt_wm[k] = sh
+        wm = rebuilt_wm
+        (out_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}, indent=2))
 
     q_cfg = cfg.get("quantization", tc.get("quantization", {"bits": 4, "group_size": 64}))
     src_bits, group_size = q_cfg["bits"], q_cfg["group_size"]
