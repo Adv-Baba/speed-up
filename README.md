@@ -81,7 +81,7 @@ During inference, the Apple Metal kernel loops **only 16 times** per 32-weight b
 | **PLE N-Gram Tables (`40.96 GB` BF16)** | **`0.00 GB` RAM** (`0.46 ms/tok` single-sync SSD streaming, exact BF16) |
 | **Dense Core in RAM** | **`6.54 GB`** (BF16) |
 | **Fused `16+1` Metal Kernels (40 layers)** | **`0.41 ms/tok`** (vectorized `half4` + unrolled `ctz()` 50% skip) |
-| **Warm Decode Speed (1024-tok run)** | **`18.2+ tok/s`** (`98.5%` reuse, `13.7 MB/tok` SSD, `23.78 GB` UM) |
+| **Warm Decode Speed** | **`23.5 – 23.7 tok/s`** (`99.2% – 99.6%` reuse, `2.8 – 6.0 MB/tok` SSD, `24.92 GB` UM) |
 
 ---
 
@@ -210,7 +210,10 @@ python3 scripts/chat.py \
 python3 scripts/chat.py \
   --model-dir ./models/qwen4-35b-16p1 \
   --bits 16p1 \
-  --max-um-gb 24.0
+  --max-um-gb 25.0 \
+  --top-p 0.75 \
+  --min-k 2 \
+  --max-tokens 4096
 ```
 
 ### Vision-Language (`Text + Image → Text`) Chat with `3+1` Dynamic-LSB
