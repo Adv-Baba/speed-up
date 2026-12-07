@@ -17,6 +17,7 @@ from mlx_lm.utils import _get_classes
 from .q2p1 import Q2P1SSDStore, q2p1_batched_matvec, q2p1_fused_moe_forward
 from .q4p1 import Q4P1SSDStore, q4p1_batched_matvec, q4p1_fused_moe_forward
 from .q16p1 import Q16P1SSDStore, q16p1_batched_matvec, q16p1_fused_moe_forward
+from .ssd_ple import attach_ssd_ple, load_dense_with_ssd_ple
 
 
 class _BaseFastSlabMoE(nn.Module):
@@ -492,7 +493,11 @@ def load_nplus1_model(
     model = model_cls(args_cls.from_dict(cfg))
 
     q_cfg = cfg.get("quantization", tc.get("quantization", {"bits": 4, "group_size": 64}))
-    dense_weights = mx.load(str(model_dir / "dense_weights.safetensors"))
+    dense_path = model_dir / "dense_weights.safetensors"
+    has_vision = hasattr(model, "model") and "vision_tower" in model.model
+    dense_weights, ple_store = load_dense_with_ssd_ple(dense_path, skip_vision=not has_vision)
+    if dense_weights is None:
+        dense_weights = mx.load(str(dense_path))
     if hasattr(model, "sanitize"):
         dense_weights = model.sanitize(dense_weights)
 
@@ -520,6 +525,16 @@ def load_nplus1_model(
         cls = FastSlab2P1MoE
 
     num_experts = tc["num_experts"]
+    if ple_store is not None:
+        attach_ssd_ple(model, ple_store)
+        orig_close = store.close
+
+        def _close_all():
+            ple_store.close()
+            orig_close()
+
+        store.close = _close_all
+
     model.load_weights(list(dense_weights.items()), strict=False)
 
     layers = model.layers if hasattr(model, "layers") else model.model.layers

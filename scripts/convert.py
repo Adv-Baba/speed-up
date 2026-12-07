@@ -337,8 +337,19 @@ def convert_from_safetensors(args, out_dir: Path) -> None:
     """Stream HuggingFace MLX Safetensors MoE shards -> 2+1-bit or 4+1-bit SSD packfile."""
     assert _fetch_file(args.repo, "config.json", out_dir / "config.json"), "Failed to fetch config.json"
     assert _fetch_file(args.repo, "model.safetensors.index.json", out_dir / "model.safetensors.index.json"), "Failed to fetch index"
-    for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "preprocessor_config.json", "video_preprocessor_config.json"):
-        _fetch_file(args.repo, fname, out_dir / fname)
+    for fname in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "special_tokens_map.json",
+        "added_tokens.json",
+        "chat_template.jinja",
+        "preprocessor_config.json",
+        "video_preprocessor_config.json",
+    ):
+        if not _fetch_file(args.repo, fname, out_dir / fname):
+            _fetch_file(args.repo, f"tokenizer-compat/{fname}", out_dir / fname)
 
     cfg = json.loads((out_dir / "config.json").read_text())
     tc = cfg.get("text_config", cfg)
