@@ -182,8 +182,9 @@ class Q3P1SSDStore:
         self.stats = StreamStats()
 
     def _read_slot(self, slot: int) -> tuple[np.ndarray, ...]:
-        buf = os.pread(self.fd, self.layout.aligned_bytes, HEADER_SIZE + slot * self.layout.aligned_bytes)
-        return tuple(np.frombuffer(buf, dtype=dt, count=int(np.prod(sh)), offset=s).reshape(sh).copy() for _, s, _, sh, dt in self.layout.slices)
+        buf = os.pread(self.fd, self.layout.aligned_bytes, HEADER_SIZE + (slot % self.total_slots) * self.layout.aligned_bytes)
+        mv = memoryview(buf)
+        return tuple(np.frombuffer(mv[s:e], dtype=dt).reshape(sh) for _, s, e, sh, dt in self.layout.slices)
 
     def close(self):
         if self._pool is not None:

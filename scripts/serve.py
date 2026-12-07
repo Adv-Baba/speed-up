@@ -267,6 +267,14 @@ def main():
     parser.add_argument("--max-um-gb", type=float, default=12.0, help="Hard Unified Memory cap for expert slab (GB)")
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
+    parser.add_argument("--dense-bits", type=int, default=None, choices=[4, 8], help="Optional runtime quantization for BF16 dense core (4 or 8)")
+    parser.add_argument("--no-entropy-pruning", action="store_true", help="Disable Shannon entropy K_eff = exp(H) expert pruning")
+    parser.add_argument("--entropy-scale", type=float, default=1.0, help="Scale factor on entropy K_eff")
+    parser.add_argument("--warmth-boost", type=float, default=0.08, help="Context-warmth sorting boost")
+    parser.add_argument("--no-zero-sync", action="store_true", help="Disable speculative zero-sync GPU decode")
+    parser.add_argument("--context-length", "--ctx", type=int, default=32768, dest="context_length", help="Context window length in tokens (default: 32768)")
+    parser.add_argument("--prefill-step-size", type=int, default=512, help="Tokens per prefill chunk (default: 512)")
+    parser.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model-name", default=None, help="Model ID reported by /v1/models")
@@ -279,6 +287,14 @@ def main():
         max_um_gb=args.max_um_gb,
         top_p=args.top_p,
         min_k=args.min_k,
+        dense_bits=args.dense_bits,
+        entropy_pruning=not args.no_entropy_pruning,
+        entropy_scale=args.entropy_scale,
+        warmth_boost=args.warmth_boost,
+        zero_sync=not args.no_zero_sync,
+        context_length=args.context_length,
+        prefill_step_size=args.prefill_step_size,
+        kv_bits=args.kv_bits,
     )
     server = create_server(engine, host=args.host, port=args.port, model_name=args.model_name)
     print(f"Ready in {engine.load_seconds:.2f}s! Serving OpenAI-compatible API at http://{args.host}:{args.port}")

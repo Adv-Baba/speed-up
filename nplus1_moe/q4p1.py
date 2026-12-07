@@ -67,6 +67,7 @@ _FUSED_4P1_GATE_UP_SRC = r"""
 
     const uint m = tg_x * 8 + simd_id;
     if (e >= E || m >= M) return;
+    if (weights[e] == 0.0f) return;
 
     const uint slot = uint(slot_ids[e]);
     const uint row_off = (slot * M + m) * N_blk;
@@ -77,18 +78,35 @@ _FUSED_4P1_GATE_UP_SRC = r"""
 
     float acc_g = 0.0f, acc_u = 0.0f;
     for (uint b = simd_lane; b < N_blk; b += 32) {
-        const uint k_base = b * 32;
-        uint32_t gm = gm_row[b]; uint64_t gv = gv_row[b];
-        while (gm != 0u) {
-            uint bit = ctz(gm); gm &= (gm - 1u);
-            uint q = uint(gv & 15ull); gv >>= 4ull;
-            acc_g += (float(q) - 7.5f) * float(x[k_base + bit]);
+        const device half* xb = x + b * 32;
+        uint32_t gm = gm_row[b]; uint64_t gv64 = gv_row[b];
+        uint32_t gv_lo = uint32_t(gv64), gv_hi = uint32_t(gv64 >> 32ull);
+        uint bit;
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            bit = ctz(gm); gm &= (gm - 1u);
+            acc_g = metal::fma(float(gv_lo & 15u) - 7.5f, float(xb[bit]), acc_g);
+            gv_lo >>= 4u;
         }
-        uint32_t um = um_row[b]; uint64_t uv = uv_row[b];
-        while (um != 0u) {
-            uint bit = ctz(um); um &= (um - 1u);
-            uint q = uint(uv & 15ull); uv >>= 4ull;
-            acc_u += (float(q) - 7.5f) * float(x[k_base + bit]);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            bit = ctz(gm); gm &= (gm - 1u);
+            acc_g = metal::fma(float(gv_hi & 15u) - 7.5f, float(xb[bit]), acc_g);
+            gv_hi >>= 4u;
+        }
+        uint32_t um = um_row[b]; uint64_t uv64 = uv_row[b];
+        uint32_t uv_lo = uint32_t(uv64), uv_hi = uint32_t(uv64 >> 32ull);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            bit = ctz(um); um &= (um - 1u);
+            acc_u = metal::fma(float(uv_lo & 15u) - 7.5f, float(xb[bit]), acc_u);
+            uv_lo >>= 4u;
+        }
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) {
+            bit = ctz(um); um &= (um - 1u);
+            acc_u = metal::fma(float(uv_hi & 15u) - 7.5f, float(xb[bit]), acc_u);
+            uv_hi >>= 4u;
         }
     }
     acc_g = simd_sum(acc_g);
@@ -115,6 +133,8 @@ _FUSED_4P1_DOWN_SRC = r"""
 
     float total = 0.0f;
     for (uint e = 0; e < E; ++e) {
+        const float w_e = weights[e];
+        if (w_e == 0.0f) continue;
         const uint slot = uint(slot_ids[e]);
         const device uint32_t* dm_row = d_masks + (slot * M + m) * N_blk;
         const device uint64_t* dv_row = d_vals  + (slot * M + m) * N_blk;
@@ -122,16 +142,25 @@ _FUSED_4P1_DOWN_SRC = r"""
 
         float acc = 0.0f;
         for (uint b = simd_lane; b < N_blk; b += 32) {
-            uint32_t dm = dm_row[b]; uint64_t dv = dv_row[b];
-            const uint k_base = b * 32;
-            while (dm != 0u) {
-                uint bit = ctz(dm); dm &= (dm - 1u);
-                uint q = uint(dv & 15ull); dv >>= 4ull;
-                acc += (float(q) - 7.5f) * float(a_row[k_base + bit]);
+            uint32_t dm = dm_row[b]; uint64_t dv64 = dv_row[b];
+            uint32_t dv_lo = uint32_t(dv64), dv_hi = uint32_t(dv64 >> 32ull);
+            const device half* ab = a_row + b * 32;
+            uint bit;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                bit = ctz(dm); dm &= (dm - 1u);
+                acc = metal::fma(float(dv_lo & 15u) - 7.5f, float(ab[bit]), acc);
+                dv_lo >>= 4u;
+            }
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) {
+                bit = ctz(dm); dm &= (dm - 1u);
+                acc = metal::fma(float(dv_hi & 15u) - 7.5f, float(ab[bit]), acc);
+                dv_hi >>= 4u;
             }
         }
         acc = simd_sum(acc);
-        if (simd_lane == 0) total += acc * float(d_scales[slot * M + m]) * weights[e];
+        if (simd_lane == 0) total = metal::fma(acc * float(d_scales[slot * M + m]), w_e, total);
     }
     if (simd_lane == 0) out[m] = half(total);
 """
@@ -151,7 +180,7 @@ def _get_4p1_kernels():
         )
         _K4_GU = mx.fast.metal_kernel(
             name="nplus1_q4p1_fused_gate_up",
-            input_names=["x", "slot_ids", "g_masks", "g_vals", "g_scales", "u_masks", "u_vals", "u_scales"],
+            input_names=["x", "slot_ids", "weights", "g_masks", "g_vals", "g_scales", "u_masks", "u_vals", "u_scales"],
             output_names=["act"],
             source=_FUSED_4P1_GATE_UP_SRC,
             ensure_row_contiguous=True,
@@ -188,7 +217,7 @@ def q4p1_fused_moe_forward(
     E, d_ff, D = slot_ids.shape[0], g_masks.shape[1], d_masks.shape[1]
     _, k_gu, k_dn = _get_4p1_kernels()
     (act,) = k_gu(
-        inputs=[x, slot_ids, g_masks, g_vals, g_scales, u_masks, u_vals, u_scales],
+        inputs=[x, slot_ids, weights, g_masks, g_vals, g_scales, u_masks, u_vals, u_scales],
         grid=(((d_ff + 7) // 8) * 256, E, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(E, d_ff)],

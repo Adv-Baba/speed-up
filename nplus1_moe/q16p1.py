@@ -82,6 +82,7 @@ _FUSED_16P1_GATE_UP_SRC = r"""
 
     const uint m = tg_x * 8 + simd_id;
     if (e >= E || m >= M) return;
+    if (weights[e] == 0.0f) return;
 
     const uint slot = uint(slot_ids[e]);
     const uint row_off = (slot * M + m) * N_blk;
@@ -156,6 +157,8 @@ _FUSED_16P1_DOWN_SRC = r"""
 
     float total = 0.0f;
     for (uint e = 0; e < E; ++e) {
+        const float w_e = weights[e];
+        if (w_e == 0.0f) continue;
         const uint slot = uint(slot_ids[e]);
         const uint row_off = (slot * M + m) * N_blk;
         const device uint32_t* dm_row  = d_masks + row_off;
@@ -187,7 +190,7 @@ _FUSED_16P1_DOWN_SRC = r"""
             bit = ctz(dm);                acc = metal::fma(float(d3.w), float(ab[bit]), acc);
         }
         acc = simd_sum(acc);
-        if (simd_lane == 0) total = metal::fma(acc, weights[e], total);
+        if (simd_lane == 0) total = metal::fma(acc, w_e, total);
     }
     if (simd_lane == 0) out[m] = half(total);
 """
@@ -206,7 +209,7 @@ def _get_kernels():
         )
         _K16_GU = mx.fast.metal_kernel(
             name="q16p1_fused_gu",
-            input_names=["x", "slot_ids", "g_masks", "g_vals", "u_masks", "u_vals"],
+            input_names=["x", "slot_ids", "weights", "g_masks", "g_vals", "u_masks", "u_vals"],
             output_names=["act"],
             source=_FUSED_16P1_GATE_UP_SRC,
         )
@@ -248,15 +251,16 @@ def q16p1_fused_moe_forward(
     K = slot_ids.shape[0]
     D_ff = g_masks.shape[1]
     D = d_masks.shape[1]
+    w_f32 = weights.astype(mx.float32)
     act = k_gu(
-        inputs=[x_1d.astype(mx.float16), slot_ids, g_masks, g_vals, u_masks, u_vals],
+        inputs=[x_1d.astype(mx.float16), slot_ids, w_f32, g_masks, g_vals, u_masks, u_vals],
         grid=(((D_ff + 7) // 8) * 256, K, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(K, D_ff)],
         output_dtypes=[mx.float16],
     )[0]
     return k_dn(
-        inputs=[act, slot_ids, weights.astype(mx.float32), d_masks, d_vals],
+        inputs=[act, slot_ids, w_f32, d_masks, d_vals],
         grid=(((D + 7) // 8) * 256, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(D,)],
@@ -346,8 +350,9 @@ class Q16P1SSDStore:
         self.stats = StreamStats()
 
     def _read_slot(self, slot: int) -> tuple[np.ndarray, ...]:
-        buf = os.pread(self.fd, self.layout.aligned_bytes, HEADER_SIZE + slot * self.layout.aligned_bytes)
-        return tuple(np.frombuffer(buf, dtype=dt, count=int(np.prod(sh)), offset=s).reshape(sh).copy() for _, s, _, sh, dt in self.layout.slices)
+        buf = os.pread(self.fd, self.layout.aligned_bytes, HEADER_SIZE + (slot % self.num_slots) * self.layout.aligned_bytes)
+        mv = memoryview(buf)
+        return tuple(np.frombuffer(mv[s:e], dtype=dt).reshape(sh) for _, s, e, sh, dt in self.layout.slices)
 
     def close(self):
         if self._pool is not None:

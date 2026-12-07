@@ -8,10 +8,10 @@
 
 This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`~2.2 bpw`)**, **`4+1`-bit (`3.0 bpw`)**, and **`16+1`-bit (`9.0 bpw`, lossless FP16)** **True/False Sorted Sparse Quantization** design patterns combined with:
 
-- **Apple Metal `ctz()` bit-skipping kernels** — skip 50% of weights (`0` bits in the mask) in hardware, cutting memory bandwidth and FLOPs in half.
-- **2-Launch Zero-Copy Fused MoE Metal Kernels** — fuse `gate + up + SiLU` in Launch 1 and `down + router weighted sum` in Launch 2 directly from a contiguous Unified Memory slab.
-- **Required-Pattern-Only SSD Streaming + Zero-RAM SSD-PLE + True O(1) LRU + Universal Memory Guard** — load only the tiny dense core (`~1.3–6.5 GB`) at startup (`~0.5–1.6s`), stream active experts from 4 KB-aligned SSD files, stream giant n-gram PLE tables (e.g., `Qwen4-35B-A3B`'s `40.96 GB` BF16 PLE) directly from SSD at **`0.00 GB` RAM** and `0.46 ms/tok`, and auto-clamp RAM to Apple Metal's safe ceiling.
-- **Vision-Language (`Text + Image → Text`) & Direct GGUF Support** — supports `Qwen3-VL` MoE models via `mlx-vlm` and direct `.gguf` → `n+1`-bit conversion (including `DeepSeek-V4-Flash` with full long-context KV Compressor & Indexer).
+- **Apple Metal `ctz()` bit-skipping kernels + Zero-Weight Early Exit** — skip 50% of weights (`0` bits in the mask) in hardware, cutting memory bandwidth and FLOPs in half (`0.19 ms/tok` across 40 layers).
+- **Chunked Zero-Sync Speculative GPU Decode + Entropy/Warmth-Sorted Routing** — replaces 40 per-layer GPU sync stalls with 10-layer zero-sync chunks, an `@mx.compile` Shannon entropy (`K_eff = exp(H(p))`) + prompt context-warmth router, pre-allocated in-place GPU slabs, and coldest-first eviction.
+- **Required-Pattern-Only SSD Streaming + Zero-Sync CPU-Hash SSD-PLE + 32K Context + Universal Memory Guard** — stream active experts from 4 KB-aligned SSD files with double-buffered parallel prefill, stream giant n-gram PLE tables (e.g., `Qwen4-35B-A3B`'s `40.96 GB` BF16 PLE) directly from SSD at **`0.00 GB` RAM** with CPU-side hashing + LRU cache, support **`32,768`-token context** (with `/file` document loading & optional `--dense-bits 8|4`), and auto-clamp RAM safely below Apple Metal's working-set limit.
+- **Dynamic On-Demand Vision (`Text + Image → Text`) & Direct GGUF Support** — keeps `vision_tower` at **`0.00 GB` RAM** during text chat and dynamically streams it from `dense_weights.safetensors` (`~0.20s`) whenever image input arrives, plus `Qwen3-VL` via `mlx-vlm` and direct `.gguf` → `n+1`-bit conversion (including `DeepSeek-V4-Flash`).
 
 ---
 
@@ -73,15 +73,20 @@ During inference, the Apple Metal kernel loops **only 16 times** per 32-weight b
 | **Peak Unified Memory** | **`11.45 GB`** |
 | **Vision + OCR Accuracy** | **8 / 8 objects + exact handwritten OCR (`"3+1 MoE Ready!"`)** |
 
-### 4. Lossless Sparse FP16 (`Qwen/Qwen4-35B-A3B`, `16+1`-bit `9.0 bpw` + Zero-RAM SSD-PLE)
+### 4. Lossless Sparse FP16 (`Qwen/Qwen4-35B-A3B`, `16+1`-bit `9.0 bpw` + Zero-RAM SSD-PLE + 32K Context)
+
+![Qwen4-35B-A3B 16+1-bit + 8-bit Dense + 32K Context Live Session](docs/qwen4_35b_16p1_32k_live.png)
 
 | Metric | Measured Result (Apple M3 Max 48 GB) |
 | :--- | :---: |
-| **Model Load Time** | **`1.59 s`** (`36.24 GB` `16+1` SSD packfile vs `~70 GB` BF16) |
-| **PLE N-Gram Tables (`40.96 GB` BF16)** | **`0.00 GB` RAM** (`0.46 ms/tok` single-sync SSD streaming, exact BF16) |
-| **Dense Core in RAM** | **`6.54 GB`** (BF16) |
-| **Fused `16+1` Metal Kernels (40 layers)** | **`0.41 ms/tok`** (vectorized `half4` + unrolled `ctz()` 50% skip) |
-| **Warm Decode Speed** | **`23.5 – 23.7 tok/s`** (`99.2% – 99.6%` reuse, `2.8 – 6.0 MB/tok` SSD, `24.92 GB` UM) |
+| **Model Load Time** | **`1.6 – 4.4 s`** (`36.24 GB` `16+1` SSD packfile vs `~70 GB` BF16; `vision_tower` lazy-loaded on demand in `0.20s`) |
+| **Context Window** | **`32,768` tokens (32K)** default with double-buffered parallel prefill & `/file` document loading |
+| **PLE N-Gram Tables (`40.96 GB` BF16)** | **`0.00 GB` RAM** (zero-GPU-sync CPU hashing + 65K-row LRU cache + parallel `pread`, exact BF16) |
+| **Dense Core in RAM** | **`3.02 GB`** (`--dense-bits 8`, near-lossless) / **`1.62 GB`** (`--dense-bits 4`) / `5.65 GB` (BF16) |
+| **Fused `16+1` Metal Kernels (40 layers)** | **`0.19 ms/tok`** pipelined (`half4` + unrolled `ctz()` 50% skip + zero-weight early exit) |
+| **Decode Speed (`--dense-bits 8`)** | **`22.3 tok/s`** cold → **`27.9 – 36.2 tok/s`** warm (`99.7% – 100.0%` reuse, `1.9 – 7.8 MB/tok` SSD, `24.55 – 24.70 GB` active Metal) |
+| **Decode Speed (`--dense-bits 4`)** | **`23.2 tok/s`** cold → **`34.8 – 48.2 tok/s`** warm (`99.9% – 100.0%` reuse, `23.9 GB` active Metal) |
+| **Reasoning & Long-Context Verified** | Exact Python state-trace JSON (`process_queue`), exact conflicting-policy JSON (`3/3`), and exact 5.4K-token `/file` needle retrieval (`COBALT-7749-FALCON`) |
 
 ---
 
@@ -204,17 +209,17 @@ python3 scripts/chat.py \
   --max-um-gb 16
 ```
 
-### Chat with `16+1`-bit (`Qwen4-35B-A3B` with automatic Zero-RAM SSD-PLE)
+### Chat with `16+1`-bit (`Qwen4-35B-A3B` + 8-bit Dense + 32K Context + Zero-RAM SSD-PLE)
 
 ```bash
 python3 scripts/chat.py \
   --model-dir ./models/qwen4-35b-16p1 \
-  --bits 16p1 \
-  --max-um-gb 25.0 \
-  --top-p 0.75 \
-  --min-k 2 \
-  --max-tokens 4096
+  --bits 16p1 --dense-bits 8 \
+  --ctx 32768 --max-tokens 4096 \
+  --max-um-gb 22 --top-p 0.75 --min-k 2
 ```
+
+*(Swap `--dense-bits 8` for `--dense-bits 4` for up to `~48 tok/s` warm decode, or omit `--dense-bits` for pure BF16 dense.)*
 
 ### Vision-Language (`Text + Image → Text`) Chat with `3+1` Dynamic-LSB
 
@@ -235,12 +240,16 @@ python3 scripts/vlm_chat.py \
 
 ### Useful Chat Flags & Commands
 
-- `--max-um-gb 12` — Hard Unified Memory LRU cap (in GB) for cached experts (e.g., set `6`–`10` on 16–24 GB Macs, `12`–`24` on 36–64 GB Macs).
-- `--top-p 0.85` — Dynamic router probability pruning (skips negligible low-weight experts per token).
-- `--max-tokens 512` — Maximum generated tokens per turn.
+- `--ctx 32768` (`--context-length`) — Context window length in tokens (default: **`32768` / 32K**).
+- `--dense-bits 8` (or `4`) — Optional runtime quantization of the BF16 dense core (keeps router gates & norms in full precision).
+- `--max-um-gb 22` — Hard Unified Memory cap (in GB) for the expert slab (auto-clamped safely below Metal's working-set limit).
+- `--top-p 0.75` / `--min-k 2` — Dynamic router probability + Shannon entropy (`K_eff = exp(H)`) pruning with context-warmth sorting (`--entropy-scale`, `--warmth-boost`).
+- `--max-tokens 4096` — Maximum generated tokens per turn (default: `2048`).
+- `--prefill-step-size 512` / `--kv-bits 4|8` / `--no-auto-clear` — Tune chunked 32K prefill, optional KV cache quantization, and multi-turn history retention.
 - Interactive commands inside chat:
-  - `/stats` — Show live expert cache reuse, SSD read MB, and Unified Memory footprint.
-  - `/clear` — Reset conversation history.
+  - `/file <path> [prompt]` — Load a local document or source file directly into the 32K context.
+  - `/stats` — Show live context usage, expert cache reuse, slab GB, active Metal GB, and peak RSS.
+  - `/clear` — Reset conversation history & prompt warmth while keeping the GPU expert slab warm.
   - `/quit` — Exit cleanly.
   - `Ctrl+C` while generating — Interrupt the current generation without exiting chat.
 

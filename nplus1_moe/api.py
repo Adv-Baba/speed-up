@@ -89,10 +89,21 @@ class NPlus1Engine:
         min_k: int = 4,
         io_threads: int = 8,
         cache_limit_mb: int = 512,
+        dense_bits: int | None = None,
+        entropy_pruning: bool = True,
+        entropy_scale: float = 1.0,
+        warmth_boost: float = 0.08,
+        zero_sync: bool = True,
+        context_length: int = 32768,
+        prefill_step_size: int = 512,
+        kv_bits: int | None = None,
     ):
         self.model_dir = Path(model_dir)
         self.bits = bits
         self.max_um_gb = float(max_um_gb)
+        self.context_length = int(context_length)
+        self.prefill_step_size = int(prefill_step_size)
+        self.kv_bits = int(kv_bits) if kv_bits is not None else None
         self._lock = threading.Lock()
         self._closed = False
 
@@ -106,6 +117,11 @@ class NPlus1Engine:
             top_p=top_p,
             min_k=min_k,
             io_threads=io_threads,
+            dense_bits=dense_bits,
+            entropy_pruning=entropy_pruning,
+            entropy_scale=entropy_scale,
+            warmth_boost=warmth_boost,
+            zero_sync=zero_sync,
         )
         self.load_seconds = time.perf_counter() - t0
         self._max_per_layer, self.flush_every_n = configure_dynamic_slab(
@@ -118,18 +134,39 @@ class NPlus1Engine:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
+    def _reset_transient(self) -> None:
+        ctrl = getattr(self.model, "_zero_sync_ctrl", None)
+        if ctrl is not None and hasattr(ctrl, "reset_transient"):
+            ctrl.reset_transient()
+
+    def reset_context_warmth(self) -> None:
+        """Reset prompt context warmth across all MoE layers (GPU expert slab stays warm)."""
+        with self._lock:
+            for m in self.moes:
+                if hasattr(m, "reset_context_warmth"):
+                    m.reset_context_warmth()
+            self._reset_transient()
+            mx.clear_cache()
+
+    def _slab_gb(self, loaded: int) -> float:
+        slab_bytes = sum(getattr(m, "slab_nbytes", 0) for m in self.moes)
+        if slab_bytes > 0:
+            return slab_bytes / (1024**3)
+        return loaded * self.store.layout.raw_bytes / (1024**3)
+
     def close(self) -> None:
         """Close SSD file descriptors and clear MLX Metal buffer cache."""
         with self._lock:
             if not self._closed:
                 self._closed = True
+                self._reset_transient()
                 self.store.close()
                 mx.clear_cache()
 
     def stats(self) -> EngineStats:
         """Return live Unified Memory usage and expert cache occupancy."""
         loaded = sum(m.num_loaded for m in self.moes)
-        um_gb = loaded * self.store.layout.raw_bytes / (1024**3)
+        um_gb = self._slab_gb(loaded)
         rss_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**3)
         return EngineStats(
             loaded_experts=loaded,
@@ -184,7 +221,15 @@ class NPlus1Engine:
             raise RuntimeError("NPlus1Engine has been closed.")
 
         sampler = _build_sampler(temperature=temperature, top_p=sampling_top_p)
-        kwargs = {"prompt": prompt_text, "max_tokens": int(max_tokens), "prefill_step_size": 256}
+        kwargs: dict = {
+            "prompt": prompt_text,
+            "max_tokens": int(max_tokens),
+            "prefill_step_size": self.prefill_step_size,
+        }
+        if self.kv_bits is not None:
+            kwargs["kv_bits"] = self.kv_bits
+            kwargs["kv_group_size"] = 64
+            kwargs["quantized_kv_start"] = 2048
         if sampler is not None:
             kwargs["sampler"] = sampler
 
@@ -209,7 +254,9 @@ class NPlus1Engine:
                             break
                     yield chunk
             finally:
+                self._reset_transient()
                 self._flush_slabs(only_heavy=False)
+                mx.clear_cache()
 
     def _generate_raw(
         self,
@@ -223,7 +270,15 @@ class NPlus1Engine:
             raise RuntimeError("NPlus1Engine has been closed.")
 
         sampler = _build_sampler(temperature=temperature, top_p=sampling_top_p)
-        kwargs = {"prompt": prompt_text, "max_tokens": int(max_tokens), "prefill_step_size": 256}
+        kwargs: dict = {
+            "prompt": prompt_text,
+            "max_tokens": int(max_tokens),
+            "prefill_step_size": self.prefill_step_size,
+        }
+        if self.kv_bits is not None:
+            kwargs["kv_bits"] = self.kv_bits
+            kwargs["kv_group_size"] = 64
+            kwargs["quantized_kv_start"] = 2048
         if sampler is not None:
             kwargs["sampler"] = sampler
 
@@ -255,7 +310,9 @@ class NPlus1Engine:
                     if gen < max_tokens:
                         finish_reason = "stop"
             finally:
+                self._reset_transient()
                 self._flush_slabs(only_heavy=False)
+                mx.clear_cache()
 
             elapsed = (time.perf_counter() - t_start) if t_start is not None else 0.0
             n_dec = max(gen - 1, 1)
@@ -265,7 +322,7 @@ class NPlus1Engine:
             misses = sum(m.decode_misses for m in self.moes)
             reuse = hits / max(hits + misses, 1) * 100.0
             loaded = sum(m.num_loaded for m in self.moes)
-            um_gb = loaded * self.store.layout.raw_bytes / (1024**3)
+            um_gb = self._slab_gb(loaded)
 
             text = "".join(chunks)
             if hit_stop:

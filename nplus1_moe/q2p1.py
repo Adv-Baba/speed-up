@@ -96,9 +96,10 @@ _FUSED_2P1_GATE_UP_SRC = r"""
 
     const uint m = tg_x * 8 + simd_id;
     if (e >= E || m >= M) return;
+    if (weights[e] == 0.0f) return;
 
     const uint slot = uint(slot_ids[e]);
-    float c0 = float(lut[0]), c1 = float(lut[1]), c2 = float(lut[2]), c3 = float(lut[3]);
+    float lut_v[4] = { float(lut[0]), float(lut[1]), float(lut[2]), float(lut[3]) };
 
     const uint row_off = (slot * M + m) * N_blk;
     const device uint32_t* gm_row = g_masks + row_off;
@@ -108,20 +109,18 @@ _FUSED_2P1_GATE_UP_SRC = r"""
 
     float acc_g = 0.0f, acc_u = 0.0f;
     for (uint b = simd_lane; b < N_blk; b += 32) {
-        const uint k_base = b * 32;
+        const device half* xb = x + b * 32;
         uint32_t gm = gm_row[b], gv = gv_row[b];
         while (gm != 0u) {
             uint bit = ctz(gm); gm &= (gm - 1u);
-            uint q = gv & 3u;   gv >>= 2u;
-            float w = (q == 0u) ? c0 : ((q == 1u) ? c1 : ((q == 2u) ? c2 : c3));
-            acc_g += w * float(x[k_base + bit]);
+            acc_g = metal::fma(lut_v[gv & 3u], float(xb[bit]), acc_g);
+            gv >>= 2u;
         }
         uint32_t um = um_row[b], uv = uv_row[b];
         while (um != 0u) {
             uint bit = ctz(um); um &= (um - 1u);
-            uint q = uv & 3u;   uv >>= 2u;
-            float w = (q == 0u) ? c0 : ((q == 1u) ? c1 : ((q == 2u) ? c2 : c3));
-            acc_u += w * float(x[k_base + bit]);
+            acc_u = metal::fma(lut_v[uv & 3u], float(xb[bit]), acc_u);
+            uv >>= 2u;
         }
     }
     acc_g = simd_sum(acc_g);
@@ -146,10 +145,12 @@ _FUSED_2P1_DOWN_SRC = r"""
     const uint m = tg_x * 8 + simd_id;
     if (m >= M) return;
 
-    float c0 = float(lut[0]), c1 = float(lut[1]), c2 = float(lut[2]), c3 = float(lut[3]);
+    float lut_v[4] = { float(lut[0]), float(lut[1]), float(lut[2]), float(lut[3]) };
     float total = 0.0f;
 
     for (uint e = 0; e < E; ++e) {
+        const float w_e = weights[e];
+        if (w_e == 0.0f) continue;
         const uint slot = uint(slot_ids[e]);
         const device uint32_t* dm_row = d_masks + (slot * M + m) * N_blk;
         const device uint32_t* dv_row = d_vals  + (slot * M + m) * N_blk;
@@ -158,16 +159,15 @@ _FUSED_2P1_DOWN_SRC = r"""
         float acc = 0.0f;
         for (uint b = simd_lane; b < N_blk; b += 32) {
             uint32_t dm = dm_row[b], dv = dv_row[b];
-            const uint k_base = b * 32;
+            const device half* ab = a_row + b * 32;
             while (dm != 0u) {
                 uint bit = ctz(dm); dm &= (dm - 1u);
-                uint q = dv & 3u;   dv >>= 2u;
-                float w = (q == 0u) ? c0 : ((q == 1u) ? c1 : ((q == 2u) ? c2 : c3));
-                acc += w * float(a_row[k_base + bit]);
+                acc = metal::fma(lut_v[dv & 3u], float(ab[bit]), acc);
+                dv >>= 2u;
             }
         }
         acc = simd_sum(acc);
-        if (simd_lane == 0) total += acc * float(d_scales[slot * M + m]) * weights[e];
+        if (simd_lane == 0) total = metal::fma(acc * float(d_scales[slot * M + m]), w_e, total);
     }
     if (simd_lane == 0) out[m] = half(total);
 """
@@ -187,7 +187,7 @@ def _get_2p1_kernels():
         )
         _K2_GU = mx.fast.metal_kernel(
             name="nplus1_q2p1_fused_gate_up",
-            input_names=["x", "slot_ids", "g_masks", "g_vals", "g_scales", "u_masks", "u_vals", "u_scales", "lut"],
+            input_names=["x", "slot_ids", "weights", "g_masks", "g_vals", "g_scales", "u_masks", "u_vals", "u_scales", "lut"],
             output_names=["act"],
             source=_FUSED_2P1_GATE_UP_SRC,
             ensure_row_contiguous=True,
@@ -225,7 +225,7 @@ def q2p1_fused_moe_forward(
     E, d_ff, D = slot_ids.shape[0], g_masks.shape[1], d_masks.shape[1]
     _, k_gu, k_dn = _get_2p1_kernels()
     (act,) = k_gu(
-        inputs=[x, slot_ids, g_masks, g_vals, g_scales, u_masks, u_vals, u_scales, lut],
+        inputs=[x, slot_ids, weights, g_masks, g_vals, g_scales, u_masks, u_vals, u_scales, lut],
         grid=(((d_ff + 7) // 8) * 256, E, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(E, d_ff)],

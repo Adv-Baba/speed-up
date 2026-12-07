@@ -27,6 +27,7 @@ import mlx.core as mx
 from mlx_lm.generate import stream_generate
 
 from nplus1_moe import configure_dynamic_slab, load_nplus1_model
+from nplus1_moe.moe_runtime import _gpu_expert_bytes
 
 
 class TerminalChatInput:
@@ -113,16 +114,74 @@ class TerminalChatInput:
                     pass
 
 
+# Unambiguous single-word follow-up cues valid even in longer prompts
 _FOLLOWUP_CUES = frozenset({
-    "it", "this", "that", "these", "those", "above", "previous", "earlier",
-    "fix", "update", "modify", "change", "add", "now", "also", "continue",
-    "more", "explain", "why", "again", "same", "test", "run", "refactor",
+    "above", "previous", "previously", "earlier", "refactor", "continue",
+    "continuing", "elaborate", "recap", "furthermore", "followup",
+})
+# Explicit multi-word follow-up phrases valid in any prompt length
+_FOLLOWUP_PHRASES = (
+    "follow up", "follow-up",
+    "fix that", "fix this", "fix it",
+    "update that", "update this", "update it",
+    "change that", "change this", "change it", "change the",
+    "modify that", "modify this", "modify the",
+    "what about", "how about", "tell me more",
+    "explain that", "explain this", "explain it",
+    "try again", "do it again",
+    "same thing", "based on", "from before",
+    "your answer", "your code", "your solution", "your response",
+    "the previous", "the above",
+    "can you fix", "can you update", "can you change", "can you add",
+)
+_FOLLOWUP_PHRASE_RE = re.compile(
+    r"(?:^|\b)(?:" + "|".join(re.escape(p) for p in _FOLLOWUP_PHRASES) + r")(?:\b|$)"
+)
+# Anaphora / imperative follow-up cues only honored on short prompts (<= 10 words)
+_SHORT_FOLLOWUP_CUES = frozenset({
+    "it", "its", "this", "that", "these", "those", "them", "they",
+    "more", "why", "how", "also", "now", "again", "same", "else",
+    "fix", "update", "modify", "change", "add", "optimize", "simplify",
+    "test", "run", "explain", "example", "instead", "wait", "actually",
 })
 _STOPWORDS = frozenset({
-    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with",
-    "is", "are", "be", "from", "by", "as", "at", "can", "you", "me", "my",
-    "write", "create", "make", "build", "implement", "design", "give", "show",
-    "using", "use", "python", "code", "script", "only", "single", "complete",
+    # Articles, prepositions, conjunctions, determiners
+    "the", "and", "for", "with", "from", "into", "onto", "upon", "about", "above",
+    "below", "under", "over", "between", "through", "during", "before", "after",
+    "without", "within", "along", "across", "around", "against", "among", "toward",
+    "towards", "than", "then", "that", "this", "these", "those", "there", "their",
+    "theirs", "them", "they", "here", "where", "when", "while", "whereas", "whether",
+    "which", "what", "who", "whom", "whose", "why", "how", "but", "not", "nor",
+    "yet", "both", "either", "neither", "each", "every", "all", "any", "some",
+    "many", "much", "more", "most", "other", "another", "such", "own", "same",
+    "only", "just", "also", "very", "too", "quite", "rather", "still", "even",
+    # Pronouns
+    "you", "your", "yours", "yourself", "him", "his", "himself", "her", "hers",
+    "herself", "its", "itself", "our", "ours", "ourselves", "myself", "everything",
+    "anything", "nothing", "something", "everyone", "someone", "anyone", "nobody",
+    # Auxiliaries & common verbs
+    "are", "was", "were", "been", "being", "have", "has", "had", "having", "does",
+    "did", "doing", "done", "will", "would", "shall", "should", "can", "could",
+    "may", "might", "must", "need", "needs", "needed", "want", "wants", "get",
+    "gets", "got", "getting", "make", "makes", "made", "take", "takes", "took",
+    "give", "gives", "gave", "given", "show", "shows", "keep", "keeps", "put",
+    "set", "let", "say", "says", "said", "tell", "told", "ask", "use", "uses",
+    "used", "using", "find", "work", "works", "try", "come", "goes", "going",
+    "look", "see", "know", "think", "help", "like", "seem", "become", "leave",
+    "call", "carry", "move", "run", "start", "stop", "check", "return", "returns",
+    # Common numbers & generic prompt phrasing
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "first", "second", "third", "last", "next", "new", "old", "good", "best",
+    "big", "small", "long", "short", "high", "low", "few", "less", "least",
+    "time", "times", "way", "ways", "day", "part", "side", "item", "items",
+    "thing", "things", "number", "count", "total", "minimum", "maximum", "min", "max",
+    "single", "multiple", "complete", "full", "simple", "basic", "brief",
+    "write", "create", "build", "implement", "design", "explain", "explanation",
+    "describe", "list", "provide", "reply", "answer", "response", "question",
+    "sentence", "paragraph", "word", "words", "text", "output", "input", "result",
+    "example", "examples", "please", "thanks", "thank", "sure", "okay", "required",
+    "safely", "properly", "correctly", "exactly", "clearly", "concisely", "detail",
+    "details", "python", "code", "script", "program", "function", "file", "data",
 })
 
 
@@ -130,72 +189,172 @@ def _content_words(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9_]{3,}", text.lower()) if w not in _STOPWORDS}
 
 
+def _is_followup_prompt(text: str) -> bool:
+    low = " ".join(text.lower().split())
+    words = re.findall(r"[a-z0-9_]+", low)
+    if not words:
+        return False
+    word_set = set(words)
+    if word_set & _FOLLOWUP_CUES:
+        return True
+    if _FOLLOWUP_PHRASE_RE.search(low):
+        return True
+    if len(words) <= 10 and (word_set & _SHORT_FOLLOWUP_CUES):
+        return True
+    return False
+
+
+def _estimate_tokens(text: str, tokenizer) -> int:
+    if not text:
+        return 0
+    if hasattr(tokenizer, "encode"):
+        return len(tokenizer.encode(text))
+    return len(text) // 4
+
+
+def _clean_assistant_for_history(reply_text: str) -> str:
+    """Strip internal <think>...</think> reasoning from stored history so multi-turn stays clean."""
+    if "</think>" in reply_text:
+        after = reply_text.split("</think>", 1)[1].strip()
+        if after:
+            return after
+    return reply_text
+
+
 def _manage_history(
     history: list[dict[str, str]],
     new_prompt: str,
     tokenizer,
     max_history_tokens: int,
-) -> tuple[list[dict[str, str]], str | None]:
-    """Universally prevent multi-turn context bloat & OOM on unrelated task switches."""
+    auto_clear: bool = True,
+) -> tuple[list[dict[str, str]], str | None, str]:
+    """Universally manage multi-turn context: preserve real follow-ups, auto-clear unrelated tasks.
+
+    Returns:
+        (updated_history, optional_user_notice, action) where action is "none" | "cleared" | "trimmed".
+    """
     has_sys = bool(history and history[0]["role"] == "system")
     sys_prefix = history[:1] if has_sys else []
     turns = history[1:] if has_sys else list(history)
     if not turns:
-        return history, None
+        return history, None, "none"
 
-    # Estimate current history token length
-    hist_text = "\n".join(m["content"] for m in turns)
-    hist_tokens = len(tokenizer.encode(hist_text)) if hasattr(tokenizer, "encode") else len(hist_text) // 4
+    turns_text = "\n".join(m["content"] for m in turns)
+    turns_tokens = _estimate_tokens(turns_text, tokenizer)
 
-    # 1. Detect clear switch to an unrelated standalone task when prior context is large
-    if hist_tokens > 512:
-        new_words_all = set(re.findall(r"[a-z0-9_]+", new_prompt.lower()))
-        has_followup = bool(new_words_all & _FOLLOWUP_CUES)
+    # 1. Detect clear switch to an unrelated standalone task when prior context is substantial
+    if auto_clear and turns_tokens > 256:
+        has_followup = _is_followup_prompt(new_prompt)
         new_content = _content_words(new_prompt)
         prev_user = next((m["content"] for m in reversed(turns) if m["role"] == "user"), "")
-        prev_content = _content_words(prev_user)
+        prev_asst = next((m["content"] for m in reversed(turns) if m["role"] == "assistant"), "")
+        prev_content = _content_words(prev_user) | _content_words(prev_asst)
         if not has_followup and len(new_content) >= 4 and len(new_content & prev_content) == 0:
-            return sys_prefix, "Auto-context: detected new unrelated task — cleared old history (GPU slab stays warm)"
+            return (
+                sys_prefix,
+                "Auto-context: detected new unrelated task — cleared old history (GPU slab stays warm)",
+                "cleared",
+            )
 
-    # 2. Enforce sliding max_history_tokens budget by dropping oldest turn pairs
+    # 2. Enforce sliding max_history_tokens budget accounting for system + turns + new_prompt
+    sys_tokens = _estimate_tokens("\n".join(m["content"] for m in sys_prefix), tokenizer) if sys_prefix else 0
+    new_tokens = _estimate_tokens(new_prompt, tokenizer)
+    total_tokens = sys_tokens + turns_tokens + new_tokens
+
     dropped = 0
-    while len(turns) >= 2 and hist_tokens > max_history_tokens:
+    # Drop oldest turn pairs first while keeping at least the most recent turn pair
+    while len(turns) > 2 and total_tokens > max_history_tokens:
         turns = turns[2:]
         dropped += 1
-        hist_text = "\n".join(m["content"] for m in turns)
-        hist_tokens = len(tokenizer.encode(hist_text)) if hasattr(tokenizer, "encode") else len(hist_text) // 4
+        turns_text = "\n".join(m["content"] for m in turns)
+        turns_tokens = _estimate_tokens(turns_text, tokenizer)
+        total_tokens = sys_tokens + turns_tokens + new_tokens
+
+    # Only drop the final remaining turn pair if truly necessary to stay within budget
+    if len(turns) >= 2 and total_tokens > max_history_tokens and (
+        turns_tokens > max_history_tokens or total_tokens > int(max_history_tokens * 1.25)
+    ):
+        turns = turns[2:]
+        dropped += 1
 
     if dropped:
-        return sys_prefix + turns, f"Auto-context: trimmed {dropped} oldest turn(s) to stay within {max_history_tokens}-token budget"
-    return sys_prefix + turns, None
+        return (
+            sys_prefix + turns,
+            f"Auto-context: trimmed {dropped} oldest turn(s) to stay within {max_history_tokens}-token budget",
+            "trimmed",
+        )
+    return sys_prefix + turns, None, "none"
 
 
 def main():
     parser = argparse.ArgumentParser(description="Interactive Chat for nplus1-moe (2+1-bit & 4+1-bit)")
     parser.add_argument("--model-dir", required=True, help="Directory created by one-time scripts/convert.py")
     parser.add_argument("--bits", default="2p1", choices=["2p1", "4p1", "16p1"], help="2p1 (2.0 bpw), 4p1 (3.0 bpw), or 16p1 (9.0 bpw FP16)")
-    parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument("--context-length", "--ctx", type=int, default=32768, dest="context_length", help="Total context window in tokens (default: 32768 / 32K)")
+    parser.add_argument("--max-tokens", type=int, default=2048, help="Max generated tokens per turn (default: 2048)")
+    parser.add_argument("--prefill-step-size", type=int, default=512, help="Tokens per chunked prefill step (default: 512)")
+    parser.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
     parser.add_argument("--max-um-gb", type=float, default=12.0, help="Hard Unified Memory cap for expert slab (GB)")
-    parser.add_argument("--max-history-tokens", type=int, default=2048, help="Auto-trim old turns beyond this token budget")
+    parser.add_argument("--dense-bits", type=int, default=None, choices=[4, 8], help="Optional runtime quantization for BF16 dense core (4 or 8)")
+    parser.add_argument("--no-entropy-pruning", action="store_true", help="Disable Shannon entropy K_eff = exp(H) expert pruning")
+    parser.add_argument("--entropy-scale", type=float, default=1.0, help="Scale factor on entropy K_eff (lower = faster, higher = more experts)")
+    parser.add_argument("--warmth-boost", type=float, default=0.08, help="Context-warmth sorting boost for prompt-warm experts")
+    parser.add_argument("--no-zero-sync", action="store_true", help="Disable speculative zero-sync GPU decode")
+    parser.add_argument("--no-auto-clear", action="store_true", help="Keep full sliding context without auto-clearing on topic switches")
+    parser.add_argument("--max-history-tokens", type=int, default=None, help="History token budget (default: context_length - max_tokens)")
     parser.add_argument("--system", default="You are a helpful, concise AI assistant.")
     args = parser.parse_args()
+
+    max_history_tokens = (
+        int(args.max_history_tokens)
+        if args.max_history_tokens is not None
+        else max(1024, int(args.context_length) - int(args.max_tokens))
+    )
 
     # Keep MLX dead Metal buffer cache small so macOS Activity Monitor stays green!
     mx.set_cache_limit(256 * 1024 * 1024)
 
-    print(f"Loading nplus1-moe ({args.bits}, max_um_gb={args.max_um_gb:.1f} GB) from {args.model_dir}...")
+    print(
+        f"Loading nplus1-moe ({args.bits}, ctx={args.context_length:,}, max_um_gb={args.max_um_gb:.1f} GB) "
+        f"from {args.model_dir}..."
+    )
     t0 = time.perf_counter()
     model, tokenizer, store, moes, total_experts = load_nplus1_model(
-        args.model_dir, mode=args.bits, top_p=args.top_p, min_k=args.min_k
+        args.model_dir,
+        mode=args.bits,
+        top_p=args.top_p,
+        min_k=args.min_k,
+        dense_bits=args.dense_bits,
+        entropy_pruning=not args.no_entropy_pruning,
+        entropy_scale=args.entropy_scale,
+        warmth_boost=args.warmth_boost,
+        zero_sync=not args.no_zero_sync,
     )
     max_per_layer, flush_n = configure_dynamic_slab(moes, store, args.max_um_gb, model=model)
+    eff_cap_gb = max_per_layer * max(len(moes), 1) * _gpu_expert_bytes(store) / (1024**3)
     print(
         f"Ready in {time.perf_counter() - t0:.2f}s! "
-        f"(RAM cap: {max_per_layer} experts/layer ~{args.max_um_gb:.1f} GB | dynamic flush every {flush_n} misses/layer). "
-        f"Type /clear, /stats, or /quit.\n"
+        f"(Context: {args.context_length:,} tok | RAM cap: {max_per_layer} experts/layer ~{eff_cap_gb:.1f} GB). "
+        f"Commands: /file <path> [prompt], /clear, /stats, /quit.\n"
     )
+
+    def _reset_transient() -> None:
+        ctrl = getattr(model, "_zero_sync_ctrl", None)
+        if ctrl is not None and hasattr(ctrl, "reset_transient"):
+            ctrl.reset_transient()
+
+    def _reset_context_state() -> None:
+        for m in moes:
+            if hasattr(m, "reset_context_warmth"):
+                m.reset_context_warmth()
+        _reset_transient()
+        mx.clear_cache()
+
+    def _allocated_slab_gb(loaded: int) -> float:
+        slab_bytes = sum(getattr(m, "slab_nbytes", 0) for m in moes)
+        return slab_bytes / (1024**3) if slab_bytes > 0 else loaded * store.layout.raw_bytes / (1024**3)
 
     history: list[dict[str, str]] = [{"role": "system", "content": args.system}] if args.system else []
     term = TerminalChatInput()
@@ -216,19 +375,45 @@ def main():
                 break
             if user_input.lower() == "/clear":
                 history = [{"role": "system", "content": args.system}] if args.system else []
-                print("[Conversation cleared — GPU expert slab stays warm!]\n")
+                _reset_context_state()
+                print("[Conversation cleared — GPU expert slab stays warm, prompt warmth reset!]\n")
                 continue
+            if user_input.lower().startswith("/file "):
+                rest = user_input[6:].strip()
+                parts = rest.split(None, 1)
+                fpath = Path(parts[0]).expanduser()
+                if not fpath.is_file():
+                    print(f"[File not found: {fpath}]\n")
+                    continue
+                file_text = fpath.read_text(errors="replace")
+                question = parts[1].strip() if len(parts) > 1 else "Summarize this document accurately."
+                user_input = f"Document ({fpath.name}):\n```\n{file_text}\n```\n\n{question}"
+                print(f"[Loaded {fpath.name}: ~{_estimate_tokens(file_text, tokenizer):,} tokens]")
             if user_input.lower() == "/stats":
                 loaded = sum(m.num_loaded for m in moes)
-                um_gb = loaded * store.layout.raw_bytes / (1024**3)
+                slab_gb = _allocated_slab_gb(loaded)
+                active_gb = mx.get_active_memory() / (1024**3)
                 rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**3)
+                hist_toks = _estimate_tokens("\n".join(m["content"] for m in history), tokenizer)
                 print(
-                    f"[Stats: {loaded:,}/{total_experts:,} experts in UM ({loaded/total_experts*100:.1f}% = {um_gb:.2f} GB) | "
-                    f"Peak RSS: {rss:.2f} GB]\n"
+                    f"[Stats: ctx {hist_toks:,}/{args.context_length:,} tok | "
+                    f"{loaded:,}/{total_experts:,} experts ({loaded/total_experts*100:.1f}%) | "
+                    f"Slab: {slab_gb:.2f} GB | Active Metal: {active_gb:.2f} GB | Peak RSS: {rss:.2f} GB]\n"
                 )
                 continue
 
-            history, ctx_note = _manage_history(history, user_input, tokenizer, args.max_history_tokens)
+            history, ctx_note, ctx_action = _manage_history(
+                history,
+                user_input,
+                tokenizer,
+                max_history_tokens,
+                auto_clear=not args.no_auto_clear,
+            )
+            if ctx_action == "cleared":
+                _reset_context_state()
+            elif ctx_action == "trimmed":
+                _reset_transient()
+                mx.clear_cache()
             if ctx_note:
                 print(f"[{ctx_note}]")
             history.append({"role": "user", "content": user_input})
@@ -238,16 +423,60 @@ def main():
                 else "\n".join(f"{m['role']}: {m['content']}" for m in history) + "\nassistant: "
             )
 
-            print("\nModel > ", end="", flush=True)
+            # Enforce hard context_length ceiling on prompt tokens so 32K never OOMs
+            prompt_ids = tokenizer.encode(prompt_text) if hasattr(tokenizer, "encode") else None
+            prompt_tok_count = len(prompt_ids) if prompt_ids is not None else len(prompt_text) // 4
+            max_prompt_tokens = max(512, int(args.context_length) - min(int(args.max_tokens), int(args.context_length) // 4))
+            gen_prompt: str | list[int] = prompt_ids if prompt_ids is not None else prompt_text
+            if prompt_ids is not None and prompt_tok_count > max_prompt_tokens:
+                # Preserve system/start prefix + newest tail tokens
+                keep_head = min(256, max_prompt_tokens // 8)
+                keep_tail = max_prompt_tokens - keep_head
+                gen_prompt = prompt_ids[:keep_head] + prompt_ids[-keep_tail:]
+                print(f"[Context truncated: {prompt_tok_count:,} -> {len(gen_prompt):,} tokens to fit {args.context_length:,} window]")
+                prompt_tok_count = len(gen_prompt)
+
+            show_progress = prompt_tok_count > args.prefill_step_size
+            prefill_printed = False
+
+            def _progress_cb(done: int, total: int) -> None:
+                nonlocal prefill_printed
+                if not show_progress:
+                    return
+                if done < total:
+                    pct = (done / max(total, 1)) * 100.0
+                    sys.stdout.write(f"\r[Prefilling {done:,}/{total:,} tokens ({pct:4.1f}%)...]")
+                    sys.stdout.flush()
+                    prefill_printed = True
+                elif prefill_printed:
+                    sys.stdout.write(f"\r[Prefilled {total:,} tokens]                    \n")
+                    sys.stdout.flush()
+                    prefill_printed = False
+
+            gen_kwargs: dict = {
+                "prompt": gen_prompt,
+                "max_tokens": args.max_tokens,
+                "prefill_step_size": args.prefill_step_size,
+                "prompt_progress_callback": _progress_cb,
+            }
+            if args.kv_bits is not None:
+                gen_kwargs["kv_bits"] = args.kv_bits
+                gen_kwargs["kv_group_size"] = 64
+                gen_kwargs["quantized_kv_start"] = 2048
+
+            if not show_progress:
+                print("\nModel > ", end="", flush=True)
+            else:
+                print()
             reply_chunks: list[str] = []
             gen = 0
             t_start = None
             cancelled = False
             try:
-                for resp in stream_generate(
-                    model, tokenizer, prompt=prompt_text, max_tokens=args.max_tokens, prefill_step_size=256
-                ):
+                for resp in stream_generate(model, tokenizer, **gen_kwargs):
                     if t_start is None:
+                        if show_progress:
+                            print("Model > ", end="", flush=True)
                         t_start = time.perf_counter()
                         store.reset_stats()
                         for m in moes:
@@ -258,16 +487,17 @@ def main():
             except KeyboardInterrupt:
                 cancelled = True
                 print("\n[Generation cancelled]")
-
-            for m in moes:
-                m.flush_pending_to_slab(max_slab_experts=max_per_layer)
-            mx.clear_cache()
+            finally:
+                _reset_transient()
+                for m in moes:
+                    m.flush_pending_to_slab(max_slab_experts=max_per_layer)
+                mx.clear_cache()
 
             reply_text = "".join(reply_chunks)
             if cancelled and not reply_text:
                 history.pop()
                 continue
-            history.append({"role": "assistant", "content": reply_text})
+            history.append({"role": "assistant", "content": _clean_assistant_for_history(reply_text)})
 
             dt = (time.perf_counter() - t_start) if t_start else 1.0
             n_dec = max(gen - 1, 1)
@@ -277,12 +507,14 @@ def main():
             misses = sum(m.decode_misses for m in moes)
             reuse = hits / max(hits + misses, 1) * 100.0
             loaded = sum(m.num_loaded for m in moes)
-            um_gb = loaded * store.layout.raw_bytes / (1024**3)
+            slab_gb = _allocated_slab_gb(loaded)
+            active_gb = mx.get_active_memory() / (1024**3)
             print(
-                f"\n\n[{gen} toks | {tok_s:.1f} tok/s | {reuse:.1f}% reuse | "
-                f"{ssd_mb:.1f} MB/tok SSD | {um_gb:.2f} GB UM ({loaded/total_experts*100:.1f}%)]\n"
+                f"\n\n[{gen} toks | ctx {prompt_tok_count + gen:,}/{args.context_length:,} | {tok_s:.1f} tok/s | "
+                f"{reuse:.1f}% reuse | {ssd_mb:.1f} MB/tok SSD | {slab_gb:.2f} GB slab / {active_gb:.2f} GB Metal ({loaded/total_experts*100:.1f}%)]\n"
             )
     finally:
+        _reset_transient()
         term.close()
         store.close()
 
