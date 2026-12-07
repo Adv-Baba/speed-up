@@ -71,6 +71,34 @@ class SSDNgramStore:
         out_u16 = uniq_u16[inv].reshape(*orig_shape, head_dim)
         return mx.array(out_u16, dtype=mx.uint16).view(mx.bfloat16)
 
+    def read_all_heads(
+        self,
+        layer_idx: int,
+        head_offsets: list[int],
+        rows_np: np.ndarray,
+    ) -> mx.array:
+        """Read all H n-gram heads in ONE single batched call (1 GPU sync instead of 16!)."""
+        shard_starts, rows_per_shard, head_dim = self.layer_shards[layer_idx]
+        # rows_np shape: (B, T, H)
+        B, T, H = rows_np.shape
+        row_bytes = head_dim * 2
+        fd = self.fd
+        if B == 1 and T == 1:
+            # Ultra-fast 1-token decode path: 16 direct preads, zero np.unique overhead
+            buf = bytearray(H * row_bytes)
+            r_list = rows_np[0, 0].tolist()
+            for h in range(H):
+                g_row = head_offsets[h] + r_list[h]
+                off = shard_starts[g_row // rows_per_shard] + (g_row % rows_per_shard) * row_bytes
+                buf[h * row_bytes : (h + 1) * row_bytes] = os.pread(fd, row_bytes, off)
+            out_u16 = np.frombuffer(buf, dtype=np.uint16).reshape(1, 1, H * head_dim)
+            return mx.array(out_u16, dtype=mx.uint16).view(mx.bfloat16)
+
+        parts = []
+        for h in range(H):
+            parts.append(self.read_rows(layer_idx, head_offsets[h], rows_np[..., h]))
+        return mx.concatenate(parts, axis=-1)
+
     def close(self) -> None:
         if self.fd >= 0:
             os.close(self.fd)
@@ -167,8 +195,51 @@ def load_dense_with_ssd_ple(
     return dense_weights, SSDNgramStore(dense_path, layer_shards)
 
 
+class SSDNGramEmbedding(nn.Module):
+    """Drop-in zero-RAM replacement for `NGramEmbedding` (1 GPU sync per token instead of 16!)."""
+
+    def __init__(self, orig_emb, store: SSDNgramStore, layer_idx: int):
+        super().__init__()
+        self.ngram_size = orig_emb.ngram_size
+        self.heads_per_ngram = orig_emb.heads_per_ngram
+        self.ngram_heads = orig_emb.ngram_heads
+        self.eos_token_id = orig_emb.eos_token_id
+        self.head_vocab_sizes = orig_emb.head_vocab_sizes
+        self._mults = orig_emb._mults
+        self._sizes = orig_emb._sizes
+        self._offsets = orig_emb._offsets
+        self._head_offsets = [int(x) for x in orig_emb._offsets.tolist()]
+        self._store = store
+        self._layer_idx = int(layer_idx)
+        self._orig_ngram_tokens = orig_emb._ngram_tokens
+
+    def __call__(self, ids: mx.array, cache=None) -> mx.array:
+        n, eos = self.ngram_size, self.eos_token_id
+        if cache is not None and cache[3] is not None:
+            prev = cache[3] ^ eos
+        else:
+            prev = mx.full((ids.shape[0], n - 1), eos, ids.dtype)
+        history = mx.concatenate([prev, ids], axis=1)
+        if cache is not None:
+            from mlx_lm.models.qwen4_exp.layers import _keep_last
+            cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+
+        tokens = self._orig_ngram_tokens(history.astype(mx.int64))
+        mixed = tokens[0] * self._mults[0]
+        rows = []
+        for s in range(1, n):
+            mixed = mx.bitwise_xor(mixed, tokens[s] * self._mults[s])
+            lo = (s - 1) * self.heads_per_ngram
+            rows.append(mixed[..., None] % self._sizes[lo : lo + self.heads_per_ngram])
+        rows_mx = mx.concatenate(rows, axis=-1)
+        mx.eval(rows_mx)
+        return self._store.read_all_heads(
+            self._layer_idx, self._head_offsets, np.asarray(rows_mx, dtype=np.int64)
+        )
+
+
 def attach_ssd_ple(model, ple_store: SSDNgramStore) -> int:
-    """Replace `layer.ple.ple_embedding.ngram_embedding` tables with zero-RAM SSD readers."""
+    """Replace `layer.ple.ple_embedding` with single-sync zero-RAM `SSDNGramEmbedding`."""
     layers = model.layers if hasattr(model, "layers") else model.model.layers
     replaced = 0
     for layer_idx in ple_store.layer_shards:
@@ -176,10 +247,7 @@ def attach_ssd_ple(model, ple_store: SSDNgramStore) -> int:
         ple = getattr(layer, "ple", None)
         if ple is None or not hasattr(ple, "ple_embedding"):
             continue
-        emb = ple.ple_embedding
-        offsets = [int(x) for x in emb._offsets.tolist()]
-        emb.ngram_embedding = [
-            SSDNgramEmbeddingTable(ple_store, layer_idx, off) for off in offsets
-        ]
-        replaced += len(offsets)
+        orig_emb = ple.ple_embedding
+        ple.ple_embedding = SSDNGramEmbedding(orig_emb, ple_store, layer_idx)
+        replaced += orig_emb.ngram_heads
     return replaced

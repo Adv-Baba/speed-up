@@ -39,19 +39,32 @@ _BATCHED_16P1_SRC = r"""
     if (e >= E || m >= M) return;
 
     const device uint32_t* mask_row = masks + (e * M + m) * N_blk;
-    const device half*     val_row  = vals  + (e * M + m) * N_blk * 16;
+    const device half4*    val_row4 = (const device half4*)(vals + (e * M + m) * N_blk * 16);
     const device half*     x_row    = x     + e * K;
 
     float acc = 0.0f;
     for (uint b = simd_lane; b < N_blk; b += 32) {
         uint32_t mask = mask_row[b];
-        const device half* vp = val_row + b * 16;
-        const uint k_base = b * 32;
-        uint vi = 0;
-        while (mask != 0u) {
-            uint bit = ctz(mask); mask &= (mask - 1u);
-            acc += float(vp[vi++]) * float(x_row[k_base + bit]);
-        }
+        const device half4* vp4 = val_row4 + b * 4;
+        const device half*  xb  = x_row + b * 32;
+        half4 v0 = vp4[0]; half4 v1 = vp4[1]; half4 v2 = vp4[2]; half4 v3 = vp4[3];
+        uint bit;
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v0.x), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v0.y), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v0.z), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v0.w), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v1.x), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v1.y), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v1.z), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v1.w), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v2.x), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v2.y), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v2.z), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v2.w), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v3.x), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v3.y), float(xb[bit]), acc);
+        bit = ctz(mask); mask &= mask - 1u; acc = metal::fma(float(v3.z), float(xb[bit]), acc);
+        bit = ctz(mask);                    acc = metal::fma(float(v3.w), float(xb[bit]), acc);
     }
     acc = simd_sum(acc);
     if (simd_lane == 0) out[e * M + m] = half(acc);
@@ -72,28 +85,54 @@ _FUSED_16P1_GATE_UP_SRC = r"""
 
     const uint slot = uint(slot_ids[e]);
     const uint row_off = (slot * M + m) * N_blk;
-    const device uint32_t* gm_row = g_masks + row_off;
-    const device half*     gv_row = g_vals  + row_off * 16;
-    const device uint32_t* um_row = u_masks + row_off;
-    const device half*     uv_row = u_vals  + row_off * 16;
+    const device uint32_t* gm_row  = g_masks + row_off;
+    const device half4*    gv_row4 = (const device half4*)(g_vals + row_off * 16);
+    const device uint32_t* um_row  = u_masks + row_off;
+    const device half4*    uv_row4 = (const device half4*)(u_vals + row_off * 16);
 
     float acc_g = 0.0f, acc_u = 0.0f;
     for (uint b = simd_lane; b < N_blk; b += 32) {
-        const uint k_base = b * 32;
+        const device half* xb = x + b * 32;
         uint32_t gm = gm_row[b];
-        const device half* gvp = gv_row + b * 16;
-        uint gi = 0;
-        while (gm != 0u) {
-            uint bit = ctz(gm); gm &= (gm - 1u);
-            acc_g += float(gvp[gi++]) * float(x[k_base + bit]);
-        }
+        const device half4* gvp4 = gv_row4 + b * 4;
+        half4 g0 = gvp4[0]; half4 g1 = gvp4[1]; half4 g2 = gvp4[2]; half4 g3 = gvp4[3];
+        uint bit;
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g0.x), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g0.y), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g0.z), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g0.w), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g1.x), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g1.y), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g1.z), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g1.w), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g2.x), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g2.y), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g2.z), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g2.w), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g3.x), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g3.y), float(xb[bit]), acc_g);
+        bit = ctz(gm); gm &= gm - 1u; acc_g = metal::fma(float(g3.z), float(xb[bit]), acc_g);
+        bit = ctz(gm);                acc_g = metal::fma(float(g3.w), float(xb[bit]), acc_g);
+
         uint32_t um = um_row[b];
-        const device half* uvp = uv_row + b * 16;
-        uint ui = 0;
-        while (um != 0u) {
-            uint bit = ctz(um); um &= (um - 1u);
-            acc_u += float(uvp[ui++]) * float(x[k_base + bit]);
-        }
+        const device half4* uvp4 = uv_row4 + b * 4;
+        half4 u0 = uvp4[0]; half4 u1 = uvp4[1]; half4 u2 = uvp4[2]; half4 u3 = uvp4[3];
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u0.x), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u0.y), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u0.z), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u0.w), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u1.x), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u1.y), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u1.z), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u1.w), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u2.x), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u2.y), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u2.z), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u2.w), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u3.x), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u3.y), float(xb[bit]), acc_u);
+        bit = ctz(um); um &= um - 1u; acc_u = metal::fma(float(u3.z), float(xb[bit]), acc_u);
+        bit = ctz(um);                acc_u = metal::fma(float(u3.w), float(xb[bit]), acc_u);
     }
     acc_g = simd_sum(acc_g);
     acc_u = simd_sum(acc_u);
@@ -119,23 +158,36 @@ _FUSED_16P1_DOWN_SRC = r"""
     for (uint e = 0; e < E; ++e) {
         const uint slot = uint(slot_ids[e]);
         const uint row_off = (slot * M + m) * N_blk;
-        const device uint32_t* dm_row = d_masks + row_off;
-        const device half*     dv_row = d_vals  + row_off * 16;
-        const device half*     a_row  = act     + e * K_ff;
+        const device uint32_t* dm_row  = d_masks + row_off;
+        const device half4*    dv_row4 = (const device half4*)(d_vals + row_off * 16);
+        const device half*     a_row   = act     + e * K_ff;
 
         float acc = 0.0f;
         for (uint b = simd_lane; b < N_blk; b += 32) {
             uint32_t dm = dm_row[b];
-            const device half* dvp = dv_row + b * 16;
-            const uint k_base = b * 32;
-            uint di = 0;
-            while (dm != 0u) {
-                uint bit = ctz(dm); dm &= (dm - 1u);
-                acc += float(dvp[di++]) * float(a_row[k_base + bit]);
-            }
+            const device half4* dvp4 = dv_row4 + b * 4;
+            const device half*  ab   = a_row + b * 32;
+            half4 d0 = dvp4[0]; half4 d1 = dvp4[1]; half4 d2 = dvp4[2]; half4 d3 = dvp4[3];
+            uint bit;
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d0.x), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d0.y), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d0.z), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d0.w), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d1.x), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d1.y), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d1.z), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d1.w), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d2.x), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d2.y), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d2.z), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d2.w), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d3.x), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d3.y), float(ab[bit]), acc);
+            bit = ctz(dm); dm &= dm - 1u; acc = metal::fma(float(d3.z), float(ab[bit]), acc);
+            bit = ctz(dm);                acc = metal::fma(float(d3.w), float(ab[bit]), acc);
         }
         acc = simd_sum(acc);
-        if (simd_lane == 0) total += acc * weights[e];
+        if (simd_lane == 0) total = metal::fma(acc, weights[e], total);
     }
     if (simd_lane == 0) out[m] = half(total);
 """
