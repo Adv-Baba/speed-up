@@ -10,7 +10,7 @@ This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`
 
 - **Apple Metal `ctz()` bit-skipping kernels** — skip 50% of weights (`0` bits in the mask) in hardware, cutting memory bandwidth and FLOPs in half.
 - **2-Launch Zero-Copy Fused MoE Metal Kernels** — fuse `gate + up + SiLU` in Launch 1 and `down + router weighted sum` in Launch 2 directly from a contiguous Unified Memory slab.
-- **Required-Pattern-Only SSD Streaming + True O(1) LRU + Universal Memory Guard** — load only the tiny dense core (`~1.3–4.4 GB`) at startup (`~0.5s`), stream only active experts from 4 KB-aligned SSD files, auto-clamp RAM to Apple Metal's safe ceiling, and dynamically calculate flush intervals from model size.
+- **Required-Pattern-Only SSD Streaming + Zero-RAM SSD-PLE + True O(1) LRU + Universal Memory Guard** — load only the tiny dense core (`~1.3–6.5 GB`) at startup (`~0.5–1.6s`), stream active experts from 4 KB-aligned SSD files, stream giant n-gram PLE tables (e.g., `Qwen4-35B-A3B`'s `40.96 GB` BF16 PLE) directly from SSD at **`0.00 GB` RAM** and `0.46 ms/tok`, and auto-clamp RAM to Apple Metal's safe ceiling.
 - **Vision-Language (`Text + Image → Text`) & Direct GGUF Support** — supports `Qwen3-VL` MoE models via `mlx-vlm` and direct `.gguf` → `n+1`-bit conversion (including `DeepSeek-V4-Flash` with full long-context KV Compressor & Indexer).
 
 ---
@@ -73,6 +73,16 @@ During inference, the Apple Metal kernel loops **only 16 times** per 32-weight b
 | **Peak Unified Memory** | **`11.45 GB`** |
 | **Vision + OCR Accuracy** | **8 / 8 objects + exact handwritten OCR (`"3+1 MoE Ready!"`)** |
 
+### 4. Lossless Sparse FP16 (`Qwen/Qwen4-35B-A3B`, `16+1`-bit `9.0 bpw` + Zero-RAM SSD-PLE)
+
+| Metric | Measured Result (Apple M3 Max 48 GB) |
+| :--- | :---: |
+| **Model Load Time** | **`1.59 s`** (`36.24 GB` `16+1` SSD packfile vs `~70 GB` BF16) |
+| **PLE N-Gram Tables (`40.96 GB` BF16)** | **`0.00 GB` RAM** (`0.46 ms/tok` single-sync SSD streaming, exact BF16) |
+| **Dense Core in RAM** | **`6.54 GB`** (BF16) |
+| **Fused `16+1` Metal Kernels (40 layers)** | **`0.41 ms/tok`** (vectorized `half4` + unrolled `ctz()` 50% skip) |
+| **Warm Decode Speed (1024-tok run)** | **`18.2+ tok/s`** (`98.5%` reuse, `13.7 MB/tok` SSD, `23.78 GB` UM) |
+
 ---
 
 ## Prerequisites
@@ -89,11 +99,12 @@ pip install --no-deps mlx-vlm
 
 ### Quick 3-Second Sanity Checks (No Model Download Required)
 
-Verify the **`2+1`-bit**, **`3+1` Dynamic-LSB**, **`4+1`-bit**, **GGUF**, and **API** self-tests:
+Verify the **`2+1`-bit**, **`3+1` Dynamic-LSB**, **`4+1`-bit**, **`16+1`-bit**, **GGUF**, and **API** self-tests:
 
 ```bash
 python3 scripts/test_kernels.py
 python3 scripts/test_3p1.py
+python3 scripts/test_16p1.py
 python3 scripts/test_gguf.py
 python3 scripts/test_api.py
 ```
@@ -138,9 +149,19 @@ python3 scripts/convert.py \
   --delete-shards
 ```
 
-### Option D: Convert Directly from GGUF (Local File, Shards, or HuggingFace GGUF Repo)
+### Option D: Convert to `16+1`-bit (`9.0 bpw` — Lossless FP16 on Kept Weights, ~36.2 GB for `Qwen4-35B-A3B`)
 
-`scripts/convert.py` includes a built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `MXFP4`) that streams one expert at a time directly into `4+1`-bit, `3+1`-bit, or `2+1`-bit:
+```bash
+python3 scripts/convert.py \
+  --repo Qwen/Qwen4-35B-A3B \
+  --out-dir ./models/qwen4-35b-16p1 \
+  --bits 16p1 \
+  --delete-shards
+```
+
+### Option E: Convert Directly from GGUF (Local File, Shards, or HuggingFace GGUF Repo)
+
+`scripts/convert.py` includes a built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `MXFP4`) that streams one expert at a time directly into `16+1`-bit, `4+1`-bit, `3+1`-bit, or `2+1`-bit:
 
 ```bash
 # Directly from a HuggingFace GGUF repo (e.g., DeepSeek-V4-Flash):
@@ -181,6 +202,15 @@ python3 scripts/chat.py \
   --model-dir ./models/qwen80b-4p1 \
   --bits 4p1 \
   --max-um-gb 16
+```
+
+### Chat with `16+1`-bit (`Qwen4-35B-A3B` with automatic Zero-RAM SSD-PLE)
+
+```bash
+python3 scripts/chat.py \
+  --model-dir ./models/qwen4-35b-16p1 \
+  --bits 16p1 \
+  --max-um-gb 24.0
 ```
 
 ### Vision-Language (`Text + Image → Text`) Chat with `3+1` Dynamic-LSB
@@ -306,18 +336,21 @@ speed-up/
 │   ├── q2p1.py              # 2+1-bit (2.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
 │   ├── q3p1.py              # 3+1 Dynamic-LSB (~2.2 bpw) quantizer, SSD store, dynamic layer skip
 │   ├── q4p1.py              # 4+1-bit (3.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
+│   ├── q16p1.py             # 16+1-bit (9.0 bpw lossless FP16) quantizer, SSD store, half4 Metal kernels
+│   ├── ssd_ple.py           # Zero-RAM single-sync SSD-PLE streamer (40.96 GB PLE -> 0 GB RAM)
 │   ├── moe_runtime.py       # Zero-copy True LRU GPU slab, dynamic N-step flush, Metal memory guard
 │   ├── deepseek4.py         # Native DeepSeek-V4-Flash MLX runtime (mHC, KV Compressor + Indexer)
 │   ├── vlm_runtime.py       # Vision-Language (Text + Image -> Text) MoE loader via mlx-vlm
-│   └── gguf_reader.py       # Zero-dependency memory-mapped GGUF v2/v3 reader & dequantizer
+│   └── gguf_reader.py       # Zero-dependency memory-mapped GGUF v2/v3 reader & dequantizer (incl. IQ2_XXS)
 ├── scripts/
-│   ├── convert.py           # ONE-TIME offline Safetensors/GGUF converter (2p1 / 3p1 / 4p1)
+│   ├── convert.py           # ONE-TIME offline Safetensors/GGUF converter (2p1 / 3p1 / 4p1 / 16p1)
 │   ├── prepare_deepseek4.py # 4-bit dense quantizer + tokenizer fetcher for GGUF DeepSeek-V4
 │   ├── chat.py              # Interactive terminal chat CLI with auto-context reset & memory guard
 │   ├── vlm_chat.py          # Interactive & one-shot Vision-Language (Text + Image -> Text) CLI
 │   ├── serve.py             # OpenAI-compatible HTTP API server (zero extra dependencies)
 │   ├── test_kernels.py      # Fast (<3s) standalone 2+1 & 4+1 Metal kernel self-test
 │   ├── test_3p1.py          # Fast (<3s) 3+1 Dynamic-LSB & Dynamic Layer Skip self-test
+│   ├── test_16p1.py         # Fast (<3s) 16+1-bit lossless FP16 Metal kernel & SSD store self-test
 │   ├── test_gguf.py         # Fast (<1s) GGUF v3 reader & dequantizer self-test
 │   └── test_api.py          # Fast (<1s) NPlus1Engine & HTTP server unit test
 ├── pyproject.toml           # Pip-installable package config
