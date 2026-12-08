@@ -295,6 +295,7 @@ def main():
     parser.add_argument("--prefill-step-size", type=int, default=512, help="Tokens per chunked prefill step (default: 512)")
     parser.add_argument("--kv-bits", type=int, default=None, choices=[4, 8], help="Optional KV cache quantization bits (4 or 8)")
     parser.add_argument("--top-p", type=float, default=0.85, help="Dynamic router probability pruning threshold")
+    parser.add_argument("--temp", "--temperature", type=float, default=0.0, dest="temperature", help="Sampling temperature (0.0 = greedy decoding)")
     parser.add_argument("--min-k", type=int, default=4, help="Minimum active experts per layer")
     parser.add_argument("--max-um-gb", type=float, default=12.0, help="Hard Unified Memory cap for expert slab (GB)")
     parser.add_argument("--dense-bits", type=int, default=None, choices=[4, 8], help="Optional runtime quantization for BF16 dense core (4 or 8)")
@@ -463,6 +464,9 @@ def main():
                 gen_kwargs["kv_bits"] = args.kv_bits
                 gen_kwargs["kv_group_size"] = 64
                 gen_kwargs["quantized_kv_start"] = 2048
+            if args.temperature > 0.0:
+                from mlx_lm.sample_utils import make_sampler
+                gen_kwargs["sampler"] = make_sampler(temp=float(args.temperature))
 
             if not show_progress:
                 print("\nModel > ", end="", flush=True)

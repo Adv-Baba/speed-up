@@ -37,6 +37,20 @@ from .moe_runtime import (
 from .vlm_runtime import load_nplus1_vlm
 from .api import EngineStats, GenerationResult, NPlus1Engine
 from .gguf_reader import GGUFReader, GGUFTensorInfo, dequantize_ggml
+from .converters import (
+    DEFAULT_CONVERT_ROOT,
+    ConvertConfig,
+    DenseMapper,
+    DenseMapperRegistry,
+    EncoderRegistry,
+    GGUFModelConverter,
+    ModelConverter,
+    PacketEncoder,
+    Qwen4GGUFDenseMapper,
+    SafetensorsModelConverter,
+    create_converter,
+    resolve_convert_out_dir,
+)
 
 __all__ = [
     "Q2P1PacketLayout",
@@ -70,4 +84,16 @@ __all__ = [
     "GGUFReader",
     "GGUFTensorInfo",
     "dequantize_ggml",
+    "DEFAULT_CONVERT_ROOT",
+    "ConvertConfig",
+    "PacketEncoder",
+    "DenseMapper",
+    "ModelConverter",
+    "EncoderRegistry",
+    "DenseMapperRegistry",
+    "Qwen4GGUFDenseMapper",
+    "GGUFModelConverter",
+    "SafetensorsModelConverter",
+    "create_converter",
+    "resolve_convert_out_dir",
 ]

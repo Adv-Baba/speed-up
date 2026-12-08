@@ -10,8 +10,8 @@ This repository implements the **`2+1`-bit (`2.0 bpw`)**, **`3+1` Dynamic-LSB (`
 
 - **Apple Metal `ctz()` bit-skipping kernels + Zero-Weight Early Exit** — skip 50% of weights (`0` bits in the mask) in hardware, cutting memory bandwidth and FLOPs in half (`0.19 ms/tok` across 40 layers).
 - **Chunked Zero-Sync Speculative GPU Decode + Entropy/Warmth-Sorted Routing** — replaces 40 per-layer GPU sync stalls with 10-layer zero-sync chunks, an `@mx.compile` Shannon entropy (`K_eff = exp(H(p))`) + prompt context-warmth router, pre-allocated in-place GPU slabs, and coldest-first eviction.
-- **Required-Pattern-Only SSD Streaming + Zero-Sync CPU-Hash SSD-PLE + 32K Context + Universal Memory Guard** — stream active experts from 4 KB-aligned SSD files with double-buffered parallel prefill, stream giant n-gram PLE tables (e.g., `Qwen4-35B-A3B`'s `40.96 GB` BF16 PLE) directly from SSD at **`0.00 GB` RAM** with CPU-side hashing + LRU cache, support **`32,768`-token context** (with `/file` document loading & optional `--dense-bits 8|4`), and auto-clamp RAM safely below Apple Metal's working-set limit.
-- **Dynamic On-Demand Vision (`Text + Image → Text`) & Direct GGUF Support** — keeps `vision_tower` at **`0.00 GB` RAM** during text chat and dynamically streams it from `dense_weights.safetensors` (`~0.20s`) whenever image input arrives, plus `Qwen3-VL` via `mlx-vlm` and direct `.gguf` → `n+1`-bit conversion (including `DeepSeek-V4-Flash`).
+- **Required-Pattern-Only SSD Streaming + Zero-Sync CPU-Hash SSD-PLE + 32K Context + Universal Memory Guard** — stream active experts from 4 KB-aligned SSD files with double-buffered parallel prefill, stream giant n-gram PLE tables (both `40.96 GB` BF16 `ple_table.bin` and `11.52 GB` `IQ4_NL` `ple_iq4nl.gguf`) directly from SSD at **`0.00 GB` RAM** with CPU-side hashing + LRU cache, support **`32,768`-token context** (with `/file` document loading & optional `--dense-bits 8|4`), and auto-clamp RAM safely below Apple Metal's working-set limit.
+- **SOLID Converter Architecture (`models/convert/`) + Dynamic On-Demand Vision & Direct GGUF Support** — modular SOLID converter package (`nplus1_moe/converters/`) outputting cleanly into `models/convert/`, zero-dependency GGUF v2/v3 reader (`IQ4_NL`, `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `MXFP4`, etc.) supporting `unsloth/Qwen4-35B-A3B-GGUF` and `DeepSeek-V4-Flash`, plus dynamic on-demand `vision_tower` streaming (`0.00 GB` RAM during text chat, `~0.20s` load on image input) and `Qwen3-VL` via `mlx-vlm`.
 
 ---
 
@@ -87,6 +87,22 @@ During inference, the Apple Metal kernel loops **only 16 times** per 32-weight b
 | **Decode Speed (`--dense-bits 8`)** | **`22.3 tok/s`** cold → **`27.9 – 36.2 tok/s`** warm (`99.7% – 100.0%` reuse, `1.9 – 7.8 MB/tok` SSD, `24.55 – 24.70 GB` active Metal) |
 | **Decode Speed (`--dense-bits 4`)** | **`23.2 tok/s`** cold → **`34.8 – 48.2 tok/s`** warm (`99.9% – 100.0%` reuse, `23.9 GB` active Metal) |
 | **Reasoning & Long-Context Verified** | Exact Python state-trace JSON (`process_queue`), exact conflicting-policy JSON (`3/3`), and exact 5.4K-token `/file` needle retrieval (`COBALT-7749-FALCON`) |
+
+### 5. `4+1`-bit GGUF + Zero-RAM `IQ4_NL` SSD-PLE (`unsloth/Qwen4-35B-A3B-GGUF`, `3.0 bpw`, `12.4 GB` Metal)
+
+![Qwen4-35B-A3B 4+1-bit GGUF + 8-bit Dense + 32K Context Live Session](docs/qwen4_35b_4p1_gguf_live.jpg)
+
+*Live 3,616-token single-file Three.js 3D crystal cavern + reflective water pool generation (`36.9 tok/s | 100.0% reuse | 0.7 MB/tok SSD | 9.61 GB slab / 12.43 GB Metal`).*
+
+| Metric | Measured Result (Apple M3 Max 48 GB) |
+| :--- | :---: |
+| **Source Model & Conversion** | `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_M`) → `models/convert/qwen4-35b-a3b-gguf-4p1` in `175.6 s` |
+| **Total Disk Footprint** | **`29.3 GB`** (`12.16 GB` `4+1` experts + `11.52 GB` `IQ4_NL` SSD-PLE + `5.65 GB` dense; vs `~78 GB` BF16+`16+1`) |
+| **Model Load Time** | **`1.34 s`** (`--dense-bits 8`) / **`0.87 s`** (`--dense-bits 4`) — all `256/256` experts/layer fit in `11.3 GB` RAM |
+| **PLE N-Gram Tables (`11.52 GB` `IQ4_NL` GGUF)** | **`0.00 GB` RAM** (streamed directly from `ple_iq4nl.gguf` via `SSDGGUFNgramStore`; `0.9974` cosine parity vs BF16) |
+| **Decode Speed (`--dense-bits 8`)** | **`26.0 tok/s`** cold → **`36.9 – 40.1 tok/s`** warm (`100.0%` reuse, `0.0 – 0.7 MB/tok` SSD, `12.43 – 13.53 GB` active Metal) |
+| **Decode Speed (`--dense-bits 4`)** | **`38.7 tok/s`** cold → **`44.5 tok/s`** warm (`100.0%` reuse, `11.34 – 12.22 GB` active Metal) |
+| **Coding & Reasoning Verified** | Full 3,616-token Three.js WebGL app, Python Quicksort PASS, exact `process_queue` JSON, and `3/3` Expense Policy JSON |
 
 ---
 
@@ -166,24 +182,32 @@ python3 scripts/convert.py \
 
 ### Option E: Convert Directly from GGUF (Local File, Shards, or HuggingFace GGUF Repo)
 
-`scripts/convert.py` includes a built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `MXFP4`) that streams one expert at a time directly into `16+1`-bit, `4+1`-bit, `3+1`-bit, or `2+1`-bit:
+`scripts/convert.py` uses our SOLID `nplus1_moe/converters/` pipeline and built-in zero-dependency GGUF v2/v3 reader (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ4_NL`, `IQ4_XS`, `MXFP4`) that streams one expert at a time directly into `models/convert/<model>-<bits>` (`16+1`, `4+1`, `3+1`, or `2+1`-bit):
 
 ```bash
+# Unsloth Qwen4-35B-A3B GGUF (UD-Q4_K_M) -> 4+1-bit + Zero-RAM IQ4_NL SSD-PLE
+# Outputs automatically to ./models/convert/qwen4-35b-a3b-gguf-4p1 when --out-dir is omitted:
+python3 scripts/convert.py \
+  --repo unsloth/Qwen4-35B-A3B-GGUF \
+  --gguf-pattern UD-Q4_K_M \
+  --bits 4p1 \
+  --delete-shards
+
 # Directly from a HuggingFace GGUF repo (e.g., DeepSeek-V4-Flash):
 python3 scripts/convert.py \
   --repo huihui-ai/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF \
   --gguf-pattern DeepSeek-V4-Flash-Q4_K-0731.gguf \
-  --out-dir ./models/deepseek-v4-4p1 \
+  --out-dir ./models/convert/deepseek-v4-4p1 \
   --bits 4p1 \
   --delete-shards
 
 # Quantize DeepSeek-V4 GGUF dense weights (14.6 GB FP16 -> 4.4 GB 4-bit) + fetch tokenizer:
 python3 scripts/prepare_deepseek4.py \
-  --model-dir ./models/deepseek-v4-4p1 \
+  --model-dir ./models/convert/deepseek-v4-4p1 \
   --bits 4 --delete-fp16-dense
 ```
 
-> **Tip:** `--delete-shards` removes each downloaded HuggingFace `.safetensors` shard immediately after converting it, keeping your peak disk usage low (only ~5 GB temporary overhead above the final converted size). You can also point `--model` at any local directory or any `mlx-lm` MoE model on HuggingFace.
+> **Tip:** When `--out-dir` is omitted, `scripts/convert.py` defaults to `models/convert/<model-slug>-<bits>` (e.g. `./models/convert/qwen4-35b-a3b-gguf-4p1`). `--delete-shards` removes each downloaded HuggingFace `.safetensors`/`.gguf` shard immediately after converting it, keeping your peak disk usage low. You can also point `--model` at any local directory or `.gguf` file.
 
 ---
 
@@ -208,6 +232,18 @@ python3 scripts/chat.py \
   --bits 4p1 \
   --max-um-gb 16
 ```
+
+### Chat with `4+1`-bit (`Qwen4-35B-A3B` GGUF + 8-bit Dense + 32K Context + `12.4 GB` Metal)
+
+```bash
+python3 scripts/chat.py \
+  --model-dir ./models/convert/qwen4-35b-a3b-gguf-4p1 \
+  --bits 4p1 --dense-bits 8 \
+  --ctx 32768 --max-tokens 4096 \
+  --max-um-gb 14 --top-p 0.75 --min-k 2
+```
+
+*(Loads in `1.34s`, runs `36.9–40.1 tok/s` warm in `~12.4–13.5 GB` Metal; swap `--dense-bits 8` for `--dense-bits 4` for `44.5 tok/s` in `~11.3–12.2 GB` Metal.)*
 
 ### Chat with `16+1`-bit (`Qwen4-35B-A3B` + 8-bit Dense + 32K Context + Zero-RAM SSD-PLE)
 
@@ -245,6 +281,7 @@ python3 scripts/vlm_chat.py \
 - `--max-um-gb 22` — Hard Unified Memory cap (in GB) for the expert slab (auto-clamped safely below Metal's working-set limit).
 - `--top-p 0.75` / `--min-k 2` — Dynamic router probability + Shannon entropy (`K_eff = exp(H)`) pruning with context-warmth sorting (`--entropy-scale`, `--warmth-boost`).
 - `--max-tokens 4096` — Maximum generated tokens per turn (default: `2048`).
+- `--temp 0` (`--temperature`) — Sampling temperature (`0.0` = greedy deterministic decode, default: `0.0`).
 - `--prefill-step-size 512` / `--kv-bits 4|8` / `--no-auto-clear` — Tune chunked 32K prefill, optional KV cache quantization, and multi-turn history retention.
 - Interactive commands inside chat:
   - `/file <path> [prompt]` — Load a local document or source file directly into the 32K context.
@@ -349,13 +386,20 @@ speed-up/
 │   ├── q3p1.py              # 3+1 Dynamic-LSB (~2.2 bpw) quantizer, SSD store, dynamic layer skip
 │   ├── q4p1.py              # 4+1-bit (3.0 bpw) quantizer, 4 KB SSD store, fused Metal kernels
 │   ├── q16p1.py             # 16+1-bit (9.0 bpw lossless FP16) quantizer, SSD store, half4 Metal kernels
-│   ├── ssd_ple.py           # Zero-RAM single-sync SSD-PLE streamer (40.96 GB PLE -> 0 GB RAM)
-│   ├── moe_runtime.py       # Zero-copy True LRU GPU slab, dynamic N-step flush, Metal memory guard
+│   ├── ssd_ple.py           # Zero-RAM CPU-hash SSD-PLE streamer (BF16 ple_table.bin & IQ4_NL ple_iq4nl.gguf)
+│   ├── moe_runtime.py       # Chunked zero-sync GPU decode, entropy/warmth router, True LRU slab, Metal memory guard
 │   ├── deepseek4.py         # Native DeepSeek-V4-Flash MLX runtime (mHC, KV Compressor + Indexer)
 │   ├── vlm_runtime.py       # Vision-Language (Text + Image -> Text) MoE loader via mlx-vlm
-│   └── gguf_reader.py       # Zero-dependency memory-mapped GGUF v2/v3 reader & dequantizer (incl. IQ2_XXS)
+│   ├── gguf_reader.py       # Zero-dependency mmap GGUF v2/v3 reader & dequantizer (incl. IQ4_NL, IQ4_XS, IQ2_XXS)
+│   └── converters/          # SOLID model converter package (default output: models/convert/)
+│       ├── __init__.py      # Converter factory (create_converter) & package exports
+│       ├── base.py          # ConvertConfig, PacketEncoder, DenseMapper, ModelConverter ABCs & HF helpers
+│       ├── encoders.py      # Q2P1 / Q3P1 / Q4P1 / Q16P1 encoders + EncoderRegistry
+│       ├── mappers.py       # Qwen4GGUFDenseMapper (DeltaNet V-head un-permutation) + DenseMapperRegistry
+│       ├── gguf_converter.py        # Streaming GGUF -> n+1-bit + Zero-RAM IQ4_NL SSD-PLE converter
+│       └── safetensors_converter.py # Streaming HF/local Safetensors -> n+1-bit + BF16 SSD-PLE converter
 ├── scripts/
-│   ├── convert.py           # ONE-TIME offline Safetensors/GGUF converter (2p1 / 3p1 / 4p1 / 16p1)
+│   ├── convert.py           # Thin CLI entry point for SOLID converters (outputs to models/convert/)
 │   ├── prepare_deepseek4.py # 4-bit dense quantizer + tokenizer fetcher for GGUF DeepSeek-V4
 │   ├── chat.py              # Interactive terminal chat CLI with auto-context reset & memory guard
 │   ├── vlm_chat.py          # Interactive & one-shot Vision-Language (Text + Image -> Text) CLI

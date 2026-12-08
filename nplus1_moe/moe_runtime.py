@@ -32,7 +32,7 @@ from mlx_lm.utils import _get_classes
 from .q2p1 import Q2P1SSDStore, q2p1_batched_matvec, q2p1_fused_moe_forward
 from .q4p1 import Q4P1SSDStore, q4p1_batched_matvec, q4p1_fused_moe_forward
 from .q16p1 import Q16P1SSDStore, q16p1_batched_matvec, q16p1_fused_moe_forward
-from .ssd_ple import attach_ssd_ple, load_dense_with_ssd_ple, load_vision_weights_from_safetensors
+from .ssd_ple import attach_ssd_ple, load_dense_with_ssd_ple, load_gguf_ple_store, load_vision_weights_from_safetensors
 
 
 # ---------------------------------------------------------------------------
@@ -1247,6 +1247,8 @@ def load_nplus1_model(
                 for k, v in dense_weights.items()
                 if not k.startswith(("model.visual.", "visual.", "model.vision_tower.", "vision_tower."))
             }
+    if ple_store is None:
+        ple_store = load_gguf_ple_store(model_dir, tc.get("ple_layer_ids"))
     if hasattr(model, "sanitize"):
         dense_weights = model.sanitize(dense_weights)
 

@@ -50,6 +50,8 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     13: ("Q5_K", 256, 176),
     14: ("Q6_K", 256, 210),
     16: ("IQ2_XXS", 256, 66),
+    20: ("IQ4_NL", 32, 18),
+    23: ("IQ4_XS", 256, 136),
     24: ("I8", 1, 1),
     25: ("I16", 1, 2),
     26: ("I32", 1, 4),
@@ -61,6 +63,11 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
 
 _MXFP4_LUT = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
+
+_KVALUES_IQ4NL = np.array(
+    [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113],
     dtype=np.float32,
 )
 
@@ -397,6 +404,33 @@ def dequantize_ggml(raw: np.ndarray, ggml_type: int, shape: tuple[int, ...]) -> 
             out[:, base + 112 : base + 128] = d * sc_n[:, 7:8] * q4[:, 16:]
         return out.reshape(shape)
 
+    if ggml_type == 20:  # IQ4_NL (32 weights = 2B fp16 d + 16B qs = 18B)
+        nb = n_elems // 32
+        b = raw.reshape(nb, 18)
+        d = b[:, 0:2].copy().view(np.float16).astype(np.float32)  # (nb, 1)
+        qs = b[:, 2:18]  # (nb, 16)
+        lo = _KVALUES_IQ4NL[qs & 0x0F]
+        hi = _KVALUES_IQ4NL[qs >> 4]
+        return (np.concatenate([lo, hi], axis=1) * d).reshape(shape)
+
+    if ggml_type == 23:  # IQ4_XS (256 weights = 2B fp16 d + 2B uint16 scales_h + 4B uint8 scales_l + 128B qs = 136B)
+        nb = n_elems // 256
+        b = raw.reshape(nb, 136)
+        d = b[:, 0:2].copy().view(np.float16).astype(np.float32)  # (nb, 1)
+        scales_h = b[:, 2:4].copy().view(np.uint16)[:, 0]  # (nb,)
+        scales_l = b[:, 4:8]  # (nb, 4)
+        qs = b[:, 8:136]  # (nb, 128)
+
+        out = np.empty((nb, 256), dtype=np.float32)
+        for ib in range(8):
+            ls_lo = (scales_l[:, ib // 2] >> (4 * (ib % 2))) & 0x0F
+            ls_hi = ((scales_h >> (2 * ib)) & 0x03).astype(np.uint16) << 4
+            dl = d[:, 0] * ((ls_lo.astype(np.int32) | ls_hi.astype(np.int32)) - 32).astype(np.float32)
+            q_ib = qs[:, ib * 16 : (ib + 1) * 16]
+            out[:, ib * 32 : ib * 32 + 16] = _KVALUES_IQ4NL[q_ib & 0x0F] * dl[:, None]
+            out[:, ib * 32 + 16 : ib * 32 + 32] = _KVALUES_IQ4NL[q_ib >> 4] * dl[:, None]
+        return out.reshape(shape)
+
     # Optional fallback if python `gguf` package is installed (e.g., for IQ2/IQ3/IQ4 types)
     try:
         import gguf as _gguf
@@ -499,16 +533,26 @@ class GGUFReader:
 
     def detect_moe_layout(self) -> dict[str, Any]:
         """Inspect GGUF tensors to find MoE layer indices, expert count, d_model, d_ff, and layout kind."""
+        nextn_layers = set()
+        for name in self.tensors:
+            mn = re.match(r"^blk\.(\d+)\.nextn\.", name)
+            if mn:
+                nextn_layers.add(int(mn.group(1)))
+
         stacked_layers = set()
         split_layers: dict[int, set[int]] = {}
         for name in self.tensors:
             m = re.match(r"^blk\.(\d+)\.ffn_gate_exps\.weight$", name)
             if m:
-                stacked_layers.add(int(m.group(1)))
+                l_idx = int(m.group(1))
+                if l_idx not in nextn_layers:
+                    stacked_layers.add(l_idx)
                 continue
             m2 = re.match(r"^blk\.(\d+)\.ffn_gate\.(\d+)\.weight$", name)
             if m2:
-                split_layers.setdefault(int(m2.group(1)), set()).add(int(m2.group(2)))
+                l_idx = int(m2.group(1))
+                if l_idx not in nextn_layers:
+                    split_layers.setdefault(l_idx, set()).add(int(m2.group(2)))
 
         if stacked_layers:
             layers = sorted(stacked_layers)

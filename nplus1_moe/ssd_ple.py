@@ -181,6 +181,177 @@ class SSDNgramStore:
             pass
 
 
+class SSDGGUFNgramStore:
+    """Zero-RAM random-access reader for GGUF-quantized (IQ4_NL / Q4_0 / Q8_0 / BF16 / F16) PLE n-gram tables.
+
+    Streams Unsloth's 11.52 GB IQ4_NL `per_layer_token_embd.weight` directly from disk at 0.00 GB RAM
+    (72 bytes/row via `os.pread` + 65K-row in-RAM LRU cache + parallel pread for cold misses).
+    """
+
+    def __init__(
+        self,
+        gguf_path: Path,
+        layer_idx: int = 1,
+        max_cache_rows: int = 65536,
+        io_threads: int = 8,
+    ):
+        from .gguf_reader import GGML_TYPES, GGUFReader, dequantize_ggml
+
+        self.path = Path(gguf_path)
+        self._dequant = dequantize_ggml
+        with GGUFReader([self.path]) as r:
+            tname = next(
+                (k for k in r.tensors if "per_layer_token_embd" in k or "ple" in k or "ngram" in k),
+                None,
+            )
+            if tname is None:
+                raise ValueError(f"No PLE n-gram tensor found in {self.path}")
+            ti = r.tensors[tname]
+            self.ggml_type = ti.ggml_type
+            self.data_offset = ti.data_offset
+            # GGUF shape is (n_rows, head_dim) after reversal
+            self.n_rows, self.head_dim = int(ti.shape[0]), int(ti.shape[1])
+            _, block_size, type_size = GGML_TYPES[self.ggml_type]
+            assert self.head_dim % block_size == 0
+            self.row_bytes = (self.head_dim // block_size) * type_size
+            self.total_bytes = self.n_rows * self.row_bytes
+
+        self.fd = os.open(str(self.path), os.O_RDONLY)
+        self.layer_shards = {int(layer_idx): ([self.data_offset], self.n_rows, self.head_dim)}
+        self._max_cache_rows = int(max_cache_rows)
+        self._row_cache: OrderedDict[int, bytes] = OrderedDict()
+        self._pool = ThreadPoolExecutor(max_workers=io_threads) if io_threads > 1 else None
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+    def _pread_one(self, off: int, row_bytes: int) -> bytes:
+        return os.pread(self.fd, row_bytes, off)
+
+    def _decode_rows_to_bf16(self, raw_buf: bytearray, n_rows: int) -> mx.array:
+        raw_np = np.frombuffer(raw_buf, dtype=np.uint8)
+        f32 = self._dequant(raw_np, self.ggml_type, (n_rows, self.head_dim))
+        return mx.array(f32, dtype=mx.float32).astype(mx.bfloat16)
+
+    def read_rows_1tok(
+        self,
+        layer_idx: int,
+        head_offsets: list[int],
+        r_list: list[int],
+    ) -> mx.array:
+        H = len(r_list)
+        rb = self.row_bytes
+        buf = bytearray(H * rb)
+        cache = self._row_cache
+        max_c = self._max_cache_rows
+        base = self.data_offset
+        misses: list[tuple[int, int, int]] = []
+
+        for h in range(H):
+            g_row = head_offsets[h] + r_list[h]
+            hit = cache.get(g_row)
+            if hit is not None:
+                cache.move_to_end(g_row)
+                buf[h * rb : (h + 1) * rb] = hit
+                self.cache_hits += 1
+            else:
+                misses.append((h, g_row, base + g_row * rb))
+
+        if misses:
+            self.cache_misses += len(misses)
+            if self._pool is not None and len(misses) > 2:
+                futs = [self._pool.submit(self._pread_one, off, rb) for _, _, off in misses]
+                raws = [f.result() for f in futs]
+            else:
+                fd = self.fd
+                raws = [os.pread(fd, rb, off) for _, _, off in misses]
+            for (h, g_row, _), raw in zip(misses, raws):
+                buf[h * rb : (h + 1) * rb] = raw
+                if max_c > 0:
+                    cache[g_row] = raw
+                    if len(cache) > max_c:
+                        cache.popitem(last=False)
+
+        decoded = self._decode_rows_to_bf16(buf, H)  # (H, head_dim) bfloat16
+        return decoded.reshape(1, 1, H * self.head_dim)
+
+    def read_rows(self, layer_idx: int, head_offset: int, indices_np: np.ndarray) -> mx.array:
+        orig_shape = indices_np.shape
+        flat = indices_np.reshape(-1)
+        rb = self.row_bytes
+        base = self.data_offset
+
+        uniq, inv = np.unique(flat, return_inverse=True)
+        buf = bytearray(uniq.size * rb)
+        cache = self._row_cache
+        max_c = self._max_cache_rows
+        misses: list[tuple[int, int, int]] = []
+        for i, r in enumerate(uniq.tolist()):
+            g_row = head_offset + int(r)
+            hit = cache.get(g_row)
+            if hit is not None:
+                buf[i * rb : (i + 1) * rb] = hit
+            else:
+                misses.append((i, g_row, base + g_row * rb))
+
+        if misses:
+            if self._pool is not None and len(misses) > 4:
+                futs = [self._pool.submit(self._pread_one, off, rb) for _, _, off in misses]
+                raws = [f.result() for f in futs]
+            else:
+                fd = self.fd
+                raws = [os.pread(fd, rb, off) for _, _, off in misses]
+            for (i, g_row, _), raw in zip(misses, raws):
+                buf[i * rb : (i + 1) * rb] = raw
+                if max_c > 0:
+                    cache[g_row] = raw
+                    if len(cache) > max_c:
+                        cache.popitem(last=False)
+
+        uniq_bf16 = self._decode_rows_to_bf16(buf, uniq.size)
+        return uniq_bf16[mx.array(inv, dtype=mx.int32)].reshape(*orig_shape, self.head_dim)
+
+    def read_all_heads(
+        self,
+        layer_idx: int,
+        head_offsets: list[int],
+        rows_np: np.ndarray,
+    ) -> mx.array:
+        B, T, H = rows_np.shape
+        if B == 1 and T == 1:
+            return self.read_rows_1tok(layer_idx, head_offsets, rows_np[0, 0].tolist())
+        parts = [self.read_rows(layer_idx, head_offsets[h], rows_np[..., h]) for h in range(H)]
+        return mx.concatenate(parts, axis=-1)
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def load_gguf_ple_store(model_dir: Path, ple_layer_ids: list[int] | None = None) -> SSDGGUFNgramStore | None:
+    """Auto-detect a GGUF-quantized PLE table (e.g. `ple_iq4nl.gguf`) in `model_dir`."""
+    candidates = sorted(model_dir.glob("ple_*.gguf")) or sorted(model_dir.glob("*engram*.gguf*"))
+    if not candidates:
+        return None
+    # `ple_layer_ids` in HF config counts from 1 (so [2] -> layer_idx 1)
+    layer_idx = (int(ple_layer_ids[0]) - 1) if ple_layer_ids else 1
+    store = SSDGGUFNgramStore(candidates[0], layer_idx=layer_idx)
+    print(
+        f"[SSD-PLE GGUF] Streaming {store.total_bytes / 1e9:.2f} GB quantized n-gram PLE "
+        f"({candidates[0].name}) from SSD (0.00 GB RAM)"
+    )
+    return store
+
+
 class SSDNgramEmbeddingTable(nn.Module):
     """Drop-in zero-RAM replacement for one head's `nn.Embedding` inside `NGramEmbedding`."""
 
